@@ -1004,7 +1004,10 @@ def _parallel_layout(hparams: Sequence["QuantRecipeHparam"], module_names: dict[
                     else []
                 )
             )
-            layout.append((module_names.get(id(module)), groups, weights))
+            name = module_names.get(id(module))
+            # Plain weights add nothing to the module's groups, so a layout recorded before each
+            # weight's own was recorded still matches, and its checkpoints still resume.
+            layout.append((name, groups, weights) if any(weights) else (name, groups))
     return tuple(layout)
 
 
@@ -2172,7 +2175,7 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 and self.quantizer_states
                 and any(
                     kind != "dp" and len(ranks) > 1
-                    for _, groups, _ in parallel_layout
+                    for _, groups, *_ in parallel_layout
                     for kind, ranks in groups
                 )
             ):
