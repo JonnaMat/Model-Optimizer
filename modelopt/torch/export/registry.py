@@ -243,8 +243,7 @@ class _ExportFormatRegistryCls:
         enabled weight quantizer of ``backend``, and with them its layer's quantization config,
         from ``export_format``: an :class:`ExportFormat`, or a function that takes the weight
         quantizer and returns an :class:`ExportFormat`, or ``None`` to leave that quantizer
-        unsupported. For fused experts, the function takes the first expert's quantizer.
-        Registering ``backend`` again replaces its format, with a warning.
+        unsupported. Registering ``backend`` again replaces its format, with a warning.
 
         The format covers the whole layer, its input quantization included: ``w4a16_nvfp4`` for
         NVFP4 weights with unquantized inputs, ``nvfp4`` with NVFP4 inputs, and, as format detection
@@ -252,11 +251,14 @@ class _ExportFormatRegistryCls:
         export decides from an AWQ format whether to fold that scale and unify it across the layers
         that share an input.
 
-        Only an :data:`ExportModuleRegistry` handler can pack these weights: the export refuses a
-        module with such weights that a built-in handler or no handler gets. Register one with
-        ``prepend=True``. It writes the packed weight and every scale of the format, the input
-        scale included; export itself writes the input quantizer's ``pre_quant_scale``. The handler
-        receives each module after the usual export preprocessing, which can change it: it can
+        Only an :data:`ExportModuleRegistry` handler from outside ModelOpt can pack these weights,
+        so register one with ``prepend=True`` that matches each module with such weights. Before it
+        packs anything, the export refuses a module with such weights that no handler or one of
+        ModelOpt's own handlers matches, and a module whose weights take different formats, which
+        its one entry of the quantization config cannot describe. The handler writes the packed
+        weight and every scale of the format, the input scale included; export itself writes the
+        input quantizer's ``pre_quant_scale``. The handler receives each module after the usual
+        export preprocessing, which can change it: it can
         merge the ``amax`` of layers that share an input, such as q/k/v and an MoE expert's gate and
         up projections, and fold a pre-quant scale (AWQ) into the preceding layernorm or linear,
         which rescales weights and recalibrates their ``amax``. Under
@@ -300,14 +302,15 @@ class _ExportFormatRegistryCls:
         return backend in self._formats
 
     @contextlib.contextmanager
-    def use_formats(self) -> Iterator[None]:
-        """Use these formats in the export running inside.
+    def use_formats(self, use: bool = True) -> Iterator[None]:
+        """Use these formats, or with ``use=False`` not, in the export running inside.
 
         ``export_hf_checkpoint`` and ``_export_transformers_checkpoint`` run inside it. Outside it,
         :meth:`format_of` returns ``None``, so that every other exporter exports a weight as it
-        would if no format were registered.
+        would if no format were registered. ``export_hf_checkpoint`` finishes a layerwise export
+        with ``use=False``, as the calibration that packed its layers used none.
         """
-        token = _USING_FORMATS.set(True)
+        token = _USING_FORMATS.set(use)
         try:
             yield
         finally:

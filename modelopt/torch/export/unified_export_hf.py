@@ -101,8 +101,6 @@ from modelopt.torch.quantization.utils import (
     fsdp2_aware_weight_update,
     module_name_maps,
     quantizer_attr_names,
-    representative_weight_quantizer,
-    weight_attr_names,
 )
 from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
 from modelopt.torch.utils import print_rank_0
@@ -678,7 +676,6 @@ def _export_quantized_weight(
     if quantization_format == QUANTIZATION_NONE:
         return
 
-    _refuse_registered_formats(sub_module)
     block_size = get_weight_block_size(sub_module, weight_name)
     quantizer_attrs = quantizer_attr_names(weight_name)
     weight: nn.Parameter = getattr(sub_module, weight_name)
@@ -917,21 +914,35 @@ def _export_quantized_weight(
     maybe_clear_cuda_cache()
 
 
-def _refuse_registered_formats(module: nn.Module) -> None:
-    """Raise if a weight of ``module`` has a format of ExportFormatRegistry.
+# Where ModelOpt's own export handlers live: their packing knows only the built-in formats.
+_BUILT_IN_HANDLERS = "modelopt.torch.export."
 
-    Only an ExportModuleRegistry handler can pack such weights. Every weight counts, also one with
-    a disabled quantizer: the built-in packing gives each weight the module's format, that of its
-    first quantized weight.
+
+def _check_registered_formats(model: nn.Module) -> None:
+    """Refuse a module with weights in formats of ExportFormatRegistry that export cannot write.
+
+    Run before anything is packed or gathered. Only an ExportModuleRegistry handler from outside
+    ModelOpt can pack such weights, and a module has one entry in the quantization config, so all
+    its weights with a format must take the same one.
     """
-    for weight_name in weight_attr_names(module):
-        quantizer = representative_weight_quantizer(module, weight_name)
-        if ExportFormatRegistry.format_of(quantizer) is not None:
+    for name, module in model.named_modules():
+        weight_quantizers = getattr(module, "iter_weight_quantizers_for_calibration", None)
+        if weight_quantizers is None:
+            continue
+        formats = {ExportFormatRegistry.format_of(q) for q in weight_quantizers()} - {None}
+        if not formats:
+            continue
+        if len(formats) > 1:
             raise NotImplementedError(
-                f"The built-in export cannot pack this {type(module).__name__}: backend "
-                f"{quantizer.backend!r} quantizes its {weight_name} in a format of "
-                "ExportFormatRegistry, which only an ExportModuleRegistry handler can pack; "
-                "register one with prepend=True."
+                f"The weights of {name} take different formats of ExportFormatRegistry, which its "
+                f"one entry of the quantization config cannot describe: {sorted(map(str, formats))}"
+            )
+        handler = ExportModuleRegistry.match(module)
+        if handler is None or handler.__module__.startswith(_BUILT_IN_HANDLERS):
+            raise NotImplementedError(
+                f"The built-in export cannot pack {name}: its weights take a format of "
+                "ExportFormatRegistry, which only an ExportModuleRegistry handler from outside "
+                "ModelOpt can pack; register one with prepend=True."
             )
 
 
@@ -951,8 +962,6 @@ def _dispatch_export_handler(name: str, sub_module: nn.Module, ctx: ExportContex
     handler = ExportModuleRegistry.match(sub_module)
     if handler is not None:
         handler(name, sub_module, ctx)
-    else:
-        _refuse_registered_formats(sub_module)
 
 
 def _resolve_export_dtype(model: nn.Module, dtype: torch.dtype | None) -> torch.dtype:
@@ -1211,6 +1220,7 @@ def _export_transformers_checkpoint(
     Raises:
         NotImplementedError: if the model has accelerate offload hooks.
     """
+    _check_registered_formats(model)
     dtype, tied_map, quant_config = _prepare_model_for_export(model, dtype, is_modelopt_qlora)
 
     if is_fsdp2_model(model):
@@ -1427,6 +1437,8 @@ def _export_diffusers_checkpoint(
     }
 
     # Refuse before any component is fused, packed or written.
+    for comp in module_components.values():
+        _check_registered_formats(comp)
     uncalibrated = {
         name: module_names
         for name, comp in module_components.items()
@@ -2309,8 +2321,10 @@ def export_hf_checkpoint(
                 "save_modelopt_state=True is not supported in the layerwise export "
                 "path and will be ignored."
             )
-        # Per-layer export wrote the shards during calibration; this writes the rest.
-        exporter.finalize(extra_state_dict=extra_state_dict)
+        # Per-layer export wrote the shards during calibration; this writes the rest. Calibration
+        # packed the layers and took the quant config without the registered formats, so does this.
+        with ExportFormatRegistry.use_formats(False):
+            exporter.finalize(extra_state_dict=extra_state_dict)
         # Into the exporter's directory, which is where finalize() wrote: export_dir may differ
         # when the recipe's layerwise.export_dir chose it.
         if _writes_extra:
@@ -2334,6 +2348,17 @@ def export_hf_checkpoint(
             **kwargs,
         )
         return
+
+    # Before anything is packed or gathered, and alike on every rank of a sharded export: all_reduce
+    # raises on every rank if the check raises on any.
+    def check_registered_formats() -> bool:
+        _check_registered_formats(model)
+        return True
+
+    if _sharded_export:
+        all_reduce("registered export formats", check_registered_formats, all)
+    else:
+        check_registered_formats()
 
     is_fsdp2_sharded = _fsdp2_sharded
 
