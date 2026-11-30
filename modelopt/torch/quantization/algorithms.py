@@ -79,7 +79,7 @@ from .ggml import GGML_FORMAT_REGISTRY
 from .ggml.common import PIN_OVERRIDES_WEIGHT, drop_search_scales
 from .nn import QuantLinearConvBase, QuantModule, SequentialQuantizer, TensorQuantizer
 from .utils import is_quantized_linear
-from .utils.core_utils import _group_ranks
+from .utils.core_utils import _fsdp2_sharded_alone, _group_ranks
 
 
 def _is_hf_quant_fused_experts_module(module: nn.Module) -> bool:
@@ -973,13 +973,17 @@ def _parallel_groups(parallel_state: ParallelState) -> dict[str, DistributedProc
     }
 
 
-def _parallel_layout(hparams: Sequence["QuantRecipeHparam"], module_names: dict[int, str]) -> tuple:
+def _parallel_layout(
+    hparams: Sequence["QuantRecipeHparam"], module_names: dict[int, str], fsdp2_alone: set[int]
+) -> tuple:
     """Which shard of its weights each searched module holds on this rank.
 
     Module by module, its tensor-, expert- and data-parallel groups by their ranks in order, and the
-    mesh and placements of each counted weight that is a DTensor. A group or mesh of one rank shards
-    nothing and is left out, so a search in one process under a one-rank process group, as a
-    single-GPU FSDP2 load runs, matches one without.
+    mesh and placements of each counted weight that is a DTensor tensor or expert parallelism
+    shards: those FSDP2 alone shards, by id in ``fsdp2_alone``, hold calibration every rank shares,
+    as plain weights do. A group or mesh of one rank shards nothing and is left out, so a search in
+    one process under a one-rank process group, as a single-GPU FSDP2 load runs, matches one
+    without.
     """
     layout = []
     for hparam in hparams:
@@ -996,7 +1000,9 @@ def _parallel_layout(hparams: Sequence["QuantRecipeHparam"], module_names: dict[
                     tuple(weight.device_mesh.mesh.flatten().tolist()),
                     tuple(map(repr, weight.placements)),
                 )
-                if isinstance(weight, DTensor) and weight.device_mesh.size() > 1
+                if isinstance(weight, DTensor)
+                and weight.device_mesh.size() > 1
+                and id(weight) not in fsdp2_alone
                 else None
                 for weight in (
                     _get_module_weights(module)
@@ -1005,8 +1011,9 @@ def _parallel_layout(hparams: Sequence["QuantRecipeHparam"], module_names: dict[
                 )
             )
             name = module_names.get(id(module))
-            # Plain weights add nothing to the module's groups, so a layout recorded before each
-            # weight's own was recorded still matches, and its checkpoints still resume.
+            # Plain weights and FSDP2's own shards add nothing to the module's groups, so a layout
+            # recorded before each weight's own was recorded still matches, and its checkpoints
+            # still resume.
             layout.append((name, groups, weights) if any(weights) else (name, groups))
     return tuple(layout)
 
@@ -2151,7 +2158,9 @@ class _AutoQuantizeBaseSearcher(BaseSearcher, ABC):
                 quant_recipe_hparams
             )
             module_names = {id(module): name for name, module in self.model.named_modules()}
-            parallel_layout = _parallel_layout(quant_recipe_hparams, module_names)
+            parallel_layout = _parallel_layout(
+                quant_recipe_hparams, module_names, _fsdp2_sharded_alone(self.model)
+            )
 
         def check_resumable() -> None:
             if not has_restored_calibration_or_scores:
