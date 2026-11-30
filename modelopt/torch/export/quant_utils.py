@@ -79,7 +79,7 @@ from .quant_format import (
     QUANTIZATION_W4A16_NVFP4,
     STATIC_INPUT_SCALE_FORMATS,
 )
-from .registry import ExportModuleRegistry
+from .registry import ExportFormatRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -470,15 +470,16 @@ def get_weight_block_size(module: nn.Module, weight_name: str = "weight") -> int
     if weight_quantizer is None:
         return 0
 
+    # Before unwrapping a SequentialQuantizer, which format detection does not unwrap either.
+    export_format = ExportFormatRegistry.format_of(weight_quantizer)
+    if export_format is not None:
+        return export_format.block_size
+
     if isinstance(weight_quantizer, SequentialQuantizer):
         weight_quantizer = weight_quantizer[0]
 
     if not weight_quantizer.is_enabled:
         return 0
-
-    declared = ExportModuleRegistry.declared_format(module)
-    if declared is not None:
-        return declared.block_size
 
     block_sizes = weight_quantizer.block_sizes
 
@@ -518,9 +519,9 @@ def _get_quantization_from_quantizers(
     if weight_quantizer is None or not weight_quantizer.is_enabled:
         return QUANTIZATION_NONE
 
-    declared = ExportModuleRegistry.declared_format(layer)
-    if declared is not None:
-        return declared.quantization_format
+    export_format = ExportFormatRegistry.format_of(weight_quantizer)
+    if export_format is not None:
+        return export_format.quantization_format
 
     if isinstance(weight_quantizer, SequentialQuantizer):
         assert (
@@ -617,15 +618,14 @@ def _get_quantization_from_quantizers(
             return QUANTIZATION_MXFP4
 
     message = f"Unsupported quantizer with num_bits: {weight_quantizer.num_bits}"
-    try:
-        declared = ExportModuleRegistry._find_declared_format(layer)
-    except Exception:  # A handler's predicate that raises must not replace this error.
-        declared = None
-    if declared is not None:
+    if (
+        not ExportFormatRegistry.in_use
+        and getattr(weight_quantizer, "backend", None) in ExportFormatRegistry
+    ):
         message += (
-            ". Its ExportModuleRegistry handler declares the format to export it in, but only "
-            "export_hf_checkpoint and _export_transformers_checkpoint read a declared format; the "
-            "other exporters, the layerwise export included, do not."
+            ". ExportFormatRegistry has a format for its backend, but only export_hf_checkpoint "
+            "and _export_transformers_checkpoint use it; the other exporters, the layerwise "
+            "export included, do not."
         )
     raise NotImplementedError(message)
 
@@ -1949,13 +1949,14 @@ def get_quant_config(
 
             for weight_name in weight_names:
                 weight_block_size = get_weight_block_size(module, weight_name)
-                if (
-                    quantization_format == QUANTIZATION_FP8_PB_WO
-                    and ExportModuleRegistry.declared_format(module) is None
-                ):
+                if quantization_format == QUANTIZATION_FP8_PB_WO:
                     # One group size can describe only square two-dimensional blocks.
                     weight_quantizer = representative_weight_quantizer(module, weight_name)
-                    if weight_quantizer is not None and weight_quantizer.is_enabled:
+                    if (
+                        weight_quantizer is not None
+                        and weight_quantizer.is_enabled
+                        and ExportFormatRegistry.format_of(weight_quantizer) is None
+                    ):
                         block_axes = {
                             axis: size
                             for axis, size in weight_quantizer.block_sizes.items()

@@ -15,10 +15,10 @@
 
 """Export of a model quantized by a custom quantization backend that an external package registers.
 
-A toy backend fake-quantizes the MLP weights and registers an export handler that packs its linears
-and declares the format it writes. The exporters that ``hf_ptq.py`` and ``llm_qat/export.py`` call
-then export the model with no change to them, the built-in packing refuses the modules whose format
-a handler declares, and the other exporters ignore the declared format.
+A toy backend fake-quantizes the MLP weights, and its package registers the format of those weights
+and an export handler that packs them. The exporters that ``hf_ptq.py`` and ``llm_qat/export.py``
+call then export the model with no change to them, the built-in packing refuses the backend's
+weights, and the other exporters ignore the format.
 """
 
 import json
@@ -39,8 +39,6 @@ from modelopt.torch.export import (
     export_hf_checkpoint,
     export_hf_vllm_fq_checkpoint,
 )
-from modelopt.torch.export.hf_export_handlers import _export_quant_linear
-from modelopt.torch.export.layerwise_export import LAYERWISE_EXPORTER_ATTR
 from modelopt.torch.export.quant_format import (
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_WO,
@@ -53,7 +51,7 @@ from modelopt.torch.export.quant_format import (
     QUANTIZATION_W4A16_NVFP4,
 )
 from modelopt.torch.export.quant_utils import get_quant_config, get_quantization_format
-from modelopt.torch.export.registry import ExportFormat, ExportModuleRegistry
+from modelopt.torch.export.registry import ExportFormat, ExportFormatRegistry, ExportModuleRegistry
 from modelopt.torch.export.unified_export_hf import (
     _export_quantized_weight,
     _export_transformers_checkpoint,
@@ -70,9 +68,12 @@ MLP_LINEARS = [
 ]
 TOY_CFG = {"num_bits": BACKEND, "backend": BACKEND, "axis": None}
 NVFP4_BLOCK_SIZE = 16
-# The formats that the toy backend's handler declares, with their block size and the quant_algo
-# and group_size that its layers then take.
-DECLARED_FORMATS = {
+NVFP4_FORMAT = ExportFormat(
+    quantization_format=QUANTIZATION_W4A16_NVFP4, block_size=NVFP4_BLOCK_SIZE
+)
+# Formats for the toy backend's weights, with their block size and the quant_algo and group_size
+# that their layers then take.
+FORMATS = {
     QUANTIZATION_W4A16_NVFP4: (NVFP4_BLOCK_SIZE, "W4A16_NVFP4", NVFP4_BLOCK_SIZE),
     QUANTIZATION_INT4_AWQ: (128, "W4A16_AWQ", 128),
     QUANTIZATION_INT8_WO: (0, "W8A16", None),
@@ -80,27 +81,15 @@ DECLARED_FORMATS = {
     QUANTIZATION_FP8_PB_WO: (128, "FP8_PB_WO", 128),
 }
 
-# The exporters as examples/hf_ptq/hf_ptq.py (with and without --vllm_fakequant_export) and
-# examples/llm_qat/export.py call them.
-EXPORTERS = {
-    "export_hf_checkpoint": lambda model, export_dir: export_hf_checkpoint(
-        model, export_dir=export_dir
-    ),
-    "export_hf_vllm_fq_checkpoint": lambda model, export_dir: export_hf_vllm_fq_checkpoint(
-        model, export_dir=export_dir, inplace_mem_efficient=True
-    ),
-    "_export_transformers_checkpoint": lambda model, export_dir: _export_transformers_checkpoint(
-        model
-    ),
-}
-PACKING_EXPORTERS = ["export_hf_checkpoint", "_export_transformers_checkpoint"]
-
 
 def _quantizer_cfg(config: dict, quantizer_name: str) -> dict:
     """Return the attributes of a quantizer of a built-in quantization config."""
     return next(
         entry["cfg"] for entry in config["quant_cfg"] if entry["quantizer_name"] == quantizer_name
     )
+
+
+FP8_CFG = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
 
 
 def _toy_fake_quant(inputs: torch.Tensor, quantizer) -> torch.Tensor:
@@ -143,25 +132,19 @@ def _excluded(name: str, quantization: dict) -> bool:
     return any(fnmatch(name, pattern) for pattern in quantization["exclude_modules"])
 
 
-def _declare(predicate, quantization_format: str, block_size: int, prepend: bool = True):
-    """Register a handler for the modules ``predicate`` matches that declares their format."""
-
-    @ExportModuleRegistry.register(
-        predicate=predicate,
-        prepend=prepend,
-        export_format=ExportFormat(quantization_format=quantization_format, block_size=block_size),
+def _register_format(quantization_format: str, block_size: int) -> None:
+    """Register the format of the toy backend's weights."""
+    ExportFormatRegistry.register(
+        BACKEND, ExportFormat(quantization_format=quantization_format, block_size=block_size)
     )
-    def _export_declared(name, module, ctx):
-        raise AssertionError(f"{name} was not to be packed")
-
-    return _export_declared
 
 
 @pytest.fixture(autouse=True)
 def registry(monkeypatch):
-    """Drop the handlers that a test registers."""
+    """Drop the handlers and the format that a test registers."""
     monkeypatch.setattr(ExportModuleRegistry, "_entries", list(ExportModuleRegistry._entries))
-    monkeypatch.setattr(ExportModuleRegistry, "_declared", dict(ExportModuleRegistry._declared))
+    yield
+    ExportFormatRegistry.unregister(BACKEND)
 
 
 @pytest.fixture
@@ -174,12 +157,9 @@ def toy_backend():
 def _register_toy_packer(quantization_format: str, block_size: int) -> dict:
     """Pack the toy backend's linears as NVFP4 tensors; returns the tensors by module name."""
     packed = {}
+    _register_format(quantization_format, block_size)
 
-    @ExportModuleRegistry.register(
-        predicate=_has_toy_weights,
-        prepend=True,
-        export_format=ExportFormat(quantization_format=quantization_format, block_size=block_size),
-    )
+    @ExportModuleRegistry.register(predicate=_has_toy_weights, prepend=True)
     def _export_toy_linear(name, module, ctx):
         out_features, in_features = module.weight.shape
         tensors = {
@@ -197,19 +177,14 @@ def _register_toy_packer(quantization_format: str, block_size: int) -> dict:
     return packed
 
 
-@pytest.mark.parametrize("exporter", PACKING_EXPORTERS)
-@pytest.mark.parametrize("quantization_format", sorted(DECLARED_FORMATS))
-def test_exports_in_the_declared_format_with_its_handler(
-    toy_backend, quantization_format, exporter, tmp_path
+@pytest.mark.parametrize("quantization_format", sorted(FORMATS))
+def test_exports_in_the_registered_format_with_its_handler(
+    toy_backend, quantization_format, tmp_path
 ):
-    block_size, quant_algo, group_size = DECLARED_FORMATS[quantization_format]
+    block_size, quant_algo, group_size = FORMATS[quantization_format]
     packed = _register_toy_packer(quantization_format, block_size)
-    result = EXPORTERS[exporter](_quantize(get_tiny_llama()), tmp_path)
-    if exporter == "export_hf_checkpoint":
-        state_dict = load_file(tmp_path / "model.safetensors")
-        hf_quant_config = json.loads((tmp_path / "hf_quant_config.json").read_text())
-    else:
-        state_dict, hf_quant_config = result
+    # As examples/llm_qat/export.py calls it; export_hf_checkpoint is in the tests below.
+    state_dict, hf_quant_config = _export_transformers_checkpoint(_quantize(get_tiny_llama()))
 
     assert sorted(packed) == sorted(MLP_LINEARS)
     for name, tensors in packed.items():
@@ -240,14 +215,9 @@ def test_the_exported_weights_decode_to_the_backend_weights_by_the_config(tmp_pa
             for name, module in model.named_modules()
             if _has_toy_weights(module)
         }
+        ExportFormatRegistry.register(BACKEND, NVFP4_FORMAT)
 
-        @ExportModuleRegistry.register(
-            predicate=_has_toy_weights,
-            prepend=True,
-            export_format=ExportFormat(
-                quantization_format=QUANTIZATION_W4A16_NVFP4, block_size=NVFP4_BLOCK_SIZE
-            ),
-        )
+        @ExportModuleRegistry.register(predicate=_has_toy_weights, prepend=True)
         def _export_nvfp4_linear(name, module, ctx):
             qtensor, scale, scale_2 = NVFP4QTensor.quantize(
                 module.weight.detach(), NVFP4_BLOCK_SIZE
@@ -278,7 +248,7 @@ def test_the_exported_weights_decode_to_the_backend_weights_by_the_config(tmp_pa
     ("quantization_format", "quant_algo"),
     [(QUANTIZATION_NVFP4, "NVFP4"), (QUANTIZATION_W4A16_NVFP4, "W4A16_NVFP4")],
 )
-def test_the_declared_format_holds_whatever_the_input_quantizer(
+def test_the_registered_format_holds_whatever_the_input_quantizer(
     toy_backend, quantization_format, quant_algo
 ):
     nvfp4_input = _quantizer_cfg(mtq.NVFP4_DEFAULT_CFG, "*input_quantizer")
@@ -287,38 +257,39 @@ def test_the_declared_format_holds_whatever_the_input_quantizer(
         extra_cfg=({"quantizer_name": "*mlp*input_quantizer", "cfg": nvfp4_input},),
         algorithm="max",
     )
-    _declare(_has_toy_weights, quantization_format, NVFP4_BLOCK_SIZE)
+    _register_format(quantization_format, NVFP4_BLOCK_SIZE)
 
-    with ExportModuleRegistry.reading_declared_formats():
+    with ExportFormatRegistry.use_formats():
         quantization = get_quant_config(model)["quantization"]
     assert quantization["quant_algo"] == quant_algo
     assert not [name for name in MLP_LINEARS if _excluded(name, quantization)]
 
 
 @pytest.mark.parametrize("quantization_format", [QUANTIZATION_W4A16_NVFP4, QUANTIZATION_FP8_PB_WO])
-def test_fused_experts_take_the_declared_format(toy_backend, quantization_format):
+def test_fused_experts_take_the_registered_format(toy_backend, quantization_format):
     model = _quantize(get_tiny_mixtral(), "*experts*weight_quantizer*")
     experts = [name for name, module in model.named_modules() if name.endswith(".mlp.experts")]
     assert experts
     assert all(_has_fused_experts(model.get_submodule(name)) for name in experts)
-    block_size, quant_algo, group_size = DECLARED_FORMATS[quantization_format]
-    _declare(_has_fused_experts, quantization_format, block_size)
+    block_size, quant_algo, group_size = FORMATS[quantization_format]
+    _register_format(quantization_format, block_size)
 
-    with ExportModuleRegistry.reading_declared_formats():
+    with ExportFormatRegistry.use_formats():
         quantization = get_quant_config(model)["quantization"]
     assert quantization["quant_algo"] == quant_algo
     assert quantization["group_size"] == group_size
     assert not [name for name in experts if _excluded(name, quantization)]
 
 
-def test_a_disabled_weight_takes_no_declared_format(toy_backend):
+def test_a_disabled_weight_takes_no_format(toy_backend):
     model = _quantize(get_tiny_llama())
     for layer in model.model.layers:
         layer.mlp.down_proj.weight_quantizer.disable()
-    # Matches the down projections too, whose weight quantizer is disabled.
-    _declare(lambda module: hasattr(module, "weight_quantizer"), QUANTIZATION_W4A16_NVFP4, 16)
+    _register_format(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
 
-    with ExportModuleRegistry.reading_declared_formats():
+    with ExportFormatRegistry.use_formats():
+        down_proj = model.model.layers[0].mlp.down_proj
+        assert ExportFormatRegistry.format_of(down_proj.weight_quantizer) is None
         quantization = get_quant_config(model)["quantization"]
     assert quantization["quant_algo"] == "W4A16_NVFP4"
     assert {name for name in MLP_LINEARS if _excluded(name, quantization)} == {
@@ -326,184 +297,120 @@ def test_a_disabled_weight_takes_no_declared_format(toy_backend):
     }
 
 
-def test_the_built_in_packing_refuses_each_weight_of_a_declared_module(toy_backend):
+def test_a_format_function_decides_for_each_quantizer_of_its_backend(toy_backend):
+    # The down projections take other arguments of the backend, whose weights have no format;
+    # the q projections are FP8, as format detection gives without a format.
+    down_proj_cfg = {**TOY_CFG, "backend_extra_args": {"packable": False}}
+    model = _quantize(
+        get_tiny_llama(),
+        extra_cfg=(
+            {"quantizer_name": "*down_proj*weight_quantizer", "cfg": down_proj_cfg},
+            {"quantizer_name": "*q_proj*weight_quantizer", "cfg": FP8_CFG},
+        ),
+    )
+    _register_format(QUANTIZATION_INT8_WO, 0)
+    with pytest.warns(UserWarning, match=f"Overwriting the export format of backend '{BACKEND}'"):
+        ExportFormatRegistry.register(
+            BACKEND,
+            lambda quantizer: (
+                NVFP4_FORMAT if (quantizer.backend_extra_args or {}).get("packable", True) else None
+            ),
+        )
+    layer = model.model.layers[0]
+
+    with ExportFormatRegistry.use_formats():
+        assert get_quantization_format(layer.mlp.up_proj) == QUANTIZATION_W4A16_NVFP4
+        assert get_quantization_format(layer.self_attn.q_proj) == QUANTIZATION_FP8
+        # Without the hint for the exporters that do not use the formats.
+        with pytest.raises(NotImplementedError, match=rf"num_bits: {BACKEND}$"):
+            get_quantization_format(layer.mlp.down_proj)
+
+
+def test_a_format_function_must_return_an_export_format(toy_backend):
+    model = _quantize(get_tiny_llama())
+    ExportFormatRegistry.register(BACKEND, lambda quantizer: QUANTIZATION_W4A16_NVFP4)
+
+    with (
+        ExportFormatRegistry.use_formats(),
+        pytest.raises(TypeError, match=f"backend '{BACKEND}' returned 'w4a16_nvfp4'"),
+    ):
+        get_quantization_format(model.model.layers[0].mlp.down_proj)
+
+
+def test_the_built_in_packing_refuses_each_weight_of_a_module_with_a_format(toy_backend):
     # GPT-OSS experts hold two weights, each with its own quantizer; down_proj's stays disabled.
     model = _quantize(
         get_tiny_gpt_oss(num_hidden_layers=1), "*experts.gate_up_proj_weight_quantizer"
     )
     experts = model.model.layers[0].mlp.experts
     assert not experts.down_proj_weight_quantizer.is_enabled
-    _declare(lambda module: module is experts, QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+    _register_format(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
 
-    with ExportModuleRegistry.reading_declared_formats():
+    with ExportFormatRegistry.use_formats():
         assert get_quantization_format(experts) == QUANTIZATION_W4A16_NVFP4
         # The packing that the built-in handler of these experts does for each weight, the
-        # disabled one included, which would otherwise take its scales in the declared format.
+        # disabled one included, which would otherwise take its scales in the registered format.
         for weight_name in ("gate_up_proj", "down_proj"):
             with pytest.raises(NotImplementedError, match="built-in export cannot pack"):
                 _export_quantized_weight(experts, torch.bfloat16, weight_name)
 
 
-def test_only_the_handler_that_exports_a_module_declares_its_format(toy_backend):
-    model = _quantize(get_tiny_llama())
-    # Registered after the built-in handler of quantized linears, which exports them instead.
-    _declare(_has_toy_weights, QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE, prepend=False)
-
-    with (
-        ExportModuleRegistry.reading_declared_formats(),
-        pytest.raises(NotImplementedError, match=rf"num_bits: {BACKEND}$"),
-    ):
-        get_quant_config(model)
-
-
-def test_re_registering_a_handler_replaces_its_declared_format(toy_backend):
-    model = _quantize(get_tiny_llama())
-    handler = _declare(_has_toy_weights, QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
-    # As when its module is reloaded.
-    ExportModuleRegistry.register(predicate=_has_toy_weights, prepend=True)(handler)
-
-    with (
-        ExportModuleRegistry.reading_declared_formats(),
-        pytest.raises(NotImplementedError, match=rf"num_bits: {BACKEND}$"),
-    ):
-        get_quant_config(model)
-
-
-def test_only_the_hf_exports_read_the_declared_format(toy_backend):
-    model = _quantize(get_tiny_llama())
-    down_proj = model.model.layers[0].mlp.down_proj
-    export_format = ExportFormat(
-        quantization_format=QUANTIZATION_W4A16_NVFP4, block_size=NVFP4_BLOCK_SIZE
-    )
-    _declare(_has_toy_weights, QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
-
-    assert ExportModuleRegistry.declared_format(down_proj) is None
-    with ExportModuleRegistry.reading_declared_formats():
-        assert ExportModuleRegistry.declared_format(down_proj) == export_format
-    # The export reads it and calls the handler, which raises; then it is unread again.
-    with pytest.raises(AssertionError, match="was not to be packed"):
-        _export_transformers_checkpoint(model)
-    assert ExportModuleRegistry.declared_format(down_proj) is None
-
-
-@pytest.mark.parametrize("caller", ["export_hf_checkpoint", "an_export_that_reads"])
-def test_finishing_a_layerwise_export_reads_no_declared_format(caller, tmp_path):
+def _with_conv() -> nn.Module:
+    """A tiny Llama with a convolution, a module type that no built-in export handler packs."""
     model = get_tiny_llama()
-    seen = []
+    model.model.layers[0].mlp.conv = nn.Conv1d(8, 8, 1)
+    return model
 
-    # Matches the unquantized lm_head, which finalize hands to its handler with the tail.
-    @ExportModuleRegistry.register(
-        predicate=lambda module: module is model.lm_head,
-        prepend=True,
-        export_format=ExportFormat(quantization_format=QUANTIZATION_FP8),
-    )
-    def _export_lm_head(name, module, ctx):
-        seen.append(ExportModuleRegistry.declared_format(module))
 
-    fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
-    layerwise = {"method": "max", "layerwise": {"enable": True, "export_dir": str(tmp_path)}}
-    _quantize(model, cfg=fp8, algorithm=layerwise)
-    if caller == "export_hf_checkpoint":
+@pytest.mark.parametrize(
+    ("get_model", "quantizer_name"),
+    [
+        (get_tiny_llama, "*mlp*weight_quantizer"),
+        (get_tiny_mixtral, "*experts*weight_quantizer*"),
+        (_with_conv, "*mlp.conv*weight_quantizer"),
+    ],
+    ids=["linears", "fused_experts", "no_built_in_handler"],
+)
+def test_a_weight_with_a_format_needs_a_handler(toy_backend, get_model, quantizer_name, tmp_path):
+    model = _quantize(get_model(), quantizer_name)
+    # A format, but no handler that packs the weights: the built-in handlers get them, which pass
+    # fused experts to the packing one expert at a time, or no handler does.
+    _register_format(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+
+    with pytest.raises(NotImplementedError, match="built-in export cannot pack"):
         export_hf_checkpoint(model, export_dir=tmp_path)
-    else:
-        with ExportModuleRegistry.reading_declared_formats():
-            getattr(model, LAYERWISE_EXPORTER_ATTR).finalize()
-            assert ExportModuleRegistry.declared_format(model.lm_head) is not None
-    # Calibration read no declared format, and neither does finalize.
-    assert seen == [None]
 
 
-def _detects_fp8(module: nn.Module) -> bool:
-    """A predicate that calls format detection, for a handler that declares no format."""
-    return isinstance(module, nn.Linear) and get_quantization_format(module) == QUANTIZATION_FP8
-
-
-def _register_fp8_linear_handler() -> list:
-    """Export the FP8 linears with a handler whose predicate calls format detection."""
-    exported = []
-
-    @ExportModuleRegistry.register(predicate=_detects_fp8, prepend=True)
-    def _export_fp8_linear(name, module, ctx):
-        exported.append(name)
-        _export_quant_linear(name, module, ctx)
-
-    return exported
-
-
-def test_a_predicate_can_detect_the_format_beside_a_declared_one(toy_backend, tmp_path):
-    fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
-    model = _quantize(
-        get_tiny_llama(),
-        "*q_proj*weight_quantizer",
-        extra_cfg=({"quantizer_name": "*mlp*weight_quantizer", "cfg": fp8},),
-        algorithm="max",
-    )
-    exported = _register_fp8_linear_handler()
-    packed = _register_toy_packer(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
-    export_hf_checkpoint(model, export_dir=tmp_path)
-
-    assert sorted(exported) == sorted(MLP_LINEARS)
-    assert sorted(packed) == [f"model.layers.{i}.self_attn.q_proj" for i in range(2)]
-    state_dict = load_file(tmp_path / "model.safetensors")
-    assert state_dict["model.layers.0.mlp.down_proj.weight"].dtype == torch.float8_e4m3fn
-
-
-def test_a_declared_format_leaves_a_detecting_predicate_working(toy_backend, tmp_path):
-    # No module is the backend's: a package that declares a format is merely imported.
-    fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
-    model = _quantize(get_tiny_llama(), cfg=fp8, algorithm="max")
-    packed = _register_toy_packer(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
-    exported = _register_fp8_linear_handler()  # matched before the declaring entry
-    export_hf_checkpoint(model, export_dir=tmp_path)
-
-    assert sorted(exported) == sorted(MLP_LINEARS)
-    assert not packed
-    config = json.loads((tmp_path / "hf_quant_config.json").read_text())
-    assert config["quantization"]["quant_algo"] == "FP8"
-
-
-def test_a_predicate_detects_the_same_format_in_detection_and_dispatch():
-    fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
-    model = _quantize(get_tiny_llama(), "*lm_head*weight_quantizer", cfg=fp8, algorithm="max")
-    _declare(lambda module: module is model.lm_head, QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+def test_only_the_hf_exports_use_the_formats(toy_backend):
+    model = _quantize(get_tiny_llama())
+    quantizer = model.model.layers[0].mlp.down_proj.weight_quantizer
+    ExportFormatRegistry.register(BACKEND, NVFP4_FORMAT)
     seen = []
 
-    def _detects(module: nn.Module) -> bool:
-        if module is model.lm_head:
-            seen.append(get_quantization_format(module))
-        return False
+    @ExportModuleRegistry.register(predicate=_has_toy_weights, prepend=True)
+    def _export_toy_linear(name, module, ctx):
+        seen.append(ExportFormatRegistry.format_of(module.weight_quantizer))
+        raise RuntimeError("stop the export")
 
-    ExportModuleRegistry.register(predicate=_detects, prepend=True)(lambda name, module, ctx: None)
-    with ExportModuleRegistry.reading_declared_formats():
-        assert get_quantization_format(model.lm_head) == QUANTIZATION_W4A16_NVFP4
-        ExportModuleRegistry.match(model.lm_head)  # as the export picks the lm_head's handler
-    # Both times, the predicate gets the format of the lm_head's quantizers.
-    assert seen == [QUANTIZATION_FP8, QUANTIZATION_FP8]
-
-
-def _fails(module: nn.Module) -> bool:
-    raise RuntimeError("the predicate failed")
+    assert ExportFormatRegistry.format_of(quantizer) is None
+    with pytest.raises(RuntimeError, match="stop the export"):
+        _export_transformers_checkpoint(model)
+    # The export uses it; then it is out of use again.
+    assert seen == [NVFP4_FORMAT]
+    assert ExportFormatRegistry.format_of(quantizer) is None
 
 
-def test_a_predicate_leaves_the_unsupported_quantizer_error(toy_backend, tmp_path):
-    model = _quantize(get_tiny_llama())
-    ExportModuleRegistry.register(predicate=_fails, prepend=True)(lambda name, module, ctx: None)
-    # A declared format, so that the error looks up the handler of the unsupported module.
-    _declare(lambda module: False, QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
-
-    with pytest.raises(
-        NotImplementedError, match=rf"^Unsupported quantizer with num_bits: {BACKEND}$"
-    ):
-        EXPORTERS["export_hf_vllm_fq_checkpoint"](model, tmp_path)
-
-
-def test_the_declared_format_must_be_an_export_format():
-    entries = list(ExportModuleRegistry._entries)
-    with pytest.raises(TypeError, match="export_format must be an ExportFormat"):
-        ExportModuleRegistry.register(
-            predicate=_has_toy_weights, export_format=QUANTIZATION_W4A16_NVFP4
-        )
-    assert ExportModuleRegistry._entries == entries
+@pytest.mark.parametrize(
+    ("backend", "export_format", "error", "message"),
+    [
+        ("", NVFP4_FORMAT, ValueError, "backend must be a non-empty string"),
+        (BACKEND, QUANTIZATION_W4A16_NVFP4, TypeError, "must be an ExportFormat or a function"),
+    ],
+)
+def test_a_backend_takes_an_export_format(backend, export_format, error, message):
+    with pytest.raises(error, match=message):
+        ExportFormatRegistry.register(backend, export_format)
+    assert backend not in ExportFormatRegistry
 
 
 @pytest.mark.parametrize(
@@ -538,11 +445,6 @@ def test_an_export_format_refuses_invalid_fields(fields, error):
         ExportFormat(**fields)
 
 
-def test_an_export_format_takes_its_fields_by_keyword():
-    with pytest.raises(TypeError):
-        ExportFormat(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
-
-
 def _megatron_packing(model: nn.Module, tmp_path) -> None:
     """Pack a layer as the Megatron export does, with the parts of the exporter that it calls."""
     exporter = SimpleNamespace(
@@ -557,9 +459,11 @@ def _megatron_packing(model: nn.Module, tmp_path) -> None:
     )
 
 
-# Exporters that do not read a declared format.
+# Exporters that do not use the formats.
 OTHER_EXPORTERS = {
-    "export_hf_vllm_fq_checkpoint": EXPORTERS["export_hf_vllm_fq_checkpoint"],
+    "export_hf_vllm_fq_checkpoint": lambda model, export_dir: export_hf_vllm_fq_checkpoint(
+        model, export_dir=export_dir, inplace_mem_efficient=True
+    ),
     "megatron": _megatron_packing,
     "functional": lambda model, tmp_path: capture_quantized_weight_export_state(
         model.model.layers[1].mlp.down_proj
@@ -567,18 +471,20 @@ OTHER_EXPORTERS = {
 }
 
 
-@pytest.mark.parametrize("exporter", sorted(OTHER_EXPORTERS))
-def test_the_other_exporters_ignore_a_declared_format(toy_backend, exporter, tmp_path):
-    model = _quantize(get_tiny_llama())
-    packed = _register_toy_packer(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+def _not_to_be_called(quantizer):
+    raise AssertionError("an exporter that ignores the formats called a format function")
 
-    # As without a declared format, but naming the exporters that read it.
+
+@pytest.mark.parametrize("exporter", sorted(OTHER_EXPORTERS))
+def test_the_other_exporters_ignore_the_formats(toy_backend, exporter, tmp_path):
+    model = _quantize(get_tiny_llama())
+    ExportFormatRegistry.register(BACKEND, _not_to_be_called)
+
+    # As without a format, but naming the exporters that use it.
     with pytest.raises(
-        NotImplementedError,
-        match=rf"num_bits: {BACKEND}\. Its ExportModuleRegistry handler declares the format",
+        NotImplementedError, match=rf"num_bits: {BACKEND}\. ExportFormatRegistry has a format"
     ):
         OTHER_EXPORTERS[exporter](model, tmp_path)
-    assert not packed
 
 
 def _offload(*modules: nn.Module) -> None:
@@ -596,7 +502,9 @@ def _load_shards(export_dir) -> dict[str, torch.Tensor]:
 
 
 @pytest.mark.parametrize("offload_lm_head", [True, False])
-def test_offloaded_export_packs_each_declared_module_once(toy_backend, offload_lm_head, tmp_path):
+def test_offloaded_export_packs_each_module_with_a_format_once(
+    toy_backend, offload_lm_head, tmp_path
+):
     pytest.importorskip("accelerate")
     lm_head_cfg = {"quantizer_name": "*lm_head*weight_quantizer", "cfg": TOY_CFG}
     model = _quantize(get_tiny_llama(), extra_cfg=(lm_head_cfg,))
@@ -617,9 +525,8 @@ def test_offloaded_export_packs_each_declared_module_once(toy_backend, offload_l
 @pytest.mark.parametrize("tied", [False, True])
 def test_offloaded_export_of_a_resident_lm_head(tied, tmp_path):
     pytest.importorskip("accelerate")
-    fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
     model = get_tiny_llama(tie_word_embeddings=tied)
-    model = _quantize(model, "*lm_head*weight_quantizer", cfg=fp8, algorithm="max")
+    model = _quantize(model, "*lm_head*weight_quantizer", cfg=FP8_CFG, algorithm="max")
     _offload(model.model.layers[0])
     export_hf_checkpoint(model, export_dir=tmp_path)
 
@@ -633,24 +540,9 @@ def test_offloaded_export_of_a_resident_lm_head(tied, tmp_path):
         assert "lm_head.weight_scale" in state_dict
 
 
-def test_the_fused_experts_packing_refuses_a_declared_expert(tmp_path):
-    fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
-    model = _quantize(get_tiny_mixtral(), "*experts*weight_quantizer*", cfg=fp8)
-    # Matches the wrapper that the built-in packing of fused experts passes for each expert.
-    _declare(
-        lambda module: type(module) is nn.Module and hasattr(module, "weight_quantizer"),
-        QUANTIZATION_FP8,
-        0,
-    )
-
-    with pytest.raises(NotImplementedError, match="built-in export cannot pack"):
-        export_hf_checkpoint(model, export_dir=tmp_path)
-
-
-@pytest.mark.parametrize("exporter", sorted(EXPORTERS))
-def test_backend_without_declared_format_is_unsupported(toy_backend, exporter, tmp_path):
+def test_a_backend_without_a_format_is_unsupported(toy_backend, tmp_path):
     model = _quantize(get_tiny_llama())
     with pytest.raises(
         NotImplementedError, match=rf"^Unsupported quantizer with num_bits: {BACKEND}$"
     ):
-        EXPORTERS[exporter](model, tmp_path)
+        export_hf_checkpoint(model, export_dir=tmp_path)

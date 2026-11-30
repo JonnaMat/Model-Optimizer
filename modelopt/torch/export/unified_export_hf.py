@@ -101,6 +101,8 @@ from modelopt.torch.quantization.utils import (
     fsdp2_aware_weight_update,
     module_name_maps,
     quantizer_attr_names,
+    representative_weight_quantizer,
+    weight_attr_names,
 )
 from modelopt.torch.quantization.utils.core_utils import has_accelerate_offload
 from modelopt.torch.utils import print_rank_0
@@ -163,7 +165,12 @@ from .quant_utils import (
     sync_tied_input_amax,
     to_quantized_weight,
 )
-from .registry import ExportContext, ExportModuleRegistry, PrepareMoEInputsRegistry
+from .registry import (
+    ExportContext,
+    ExportFormatRegistry,
+    ExportModuleRegistry,
+    PrepareMoEInputsRegistry,
+)
 
 __all__ = ["export_hf_checkpoint", "export_speculative_decoding"]
 
@@ -671,13 +678,7 @@ def _export_quantized_weight(
     if quantization_format == QUANTIZATION_NONE:
         return
 
-    # The built-in fused-experts packing passes a wrapper per expert, which a handler can match.
-    if ExportModuleRegistry.declared_format(sub_module) is not None:
-        raise NotImplementedError(
-            f"The built-in export cannot pack this {type(sub_module).__name__}: the "
-            "ExportModuleRegistry handler that matches it declares its quantization format, and "
-            "only that handler can pack it."
-        )
+    _refuse_registered_formats(sub_module)
     block_size = get_weight_block_size(sub_module, weight_name)
     quantizer_attrs = quantizer_attr_names(weight_name)
     weight: nn.Parameter = getattr(sub_module, weight_name)
@@ -916,6 +917,24 @@ def _export_quantized_weight(
     maybe_clear_cuda_cache()
 
 
+def _refuse_registered_formats(module: nn.Module) -> None:
+    """Raise if a weight of ``module`` has a format of ExportFormatRegistry.
+
+    Only an ExportModuleRegistry handler can pack such weights. Every weight counts, also one with
+    a disabled quantizer: the built-in packing gives each weight the module's format, that of its
+    first quantized weight.
+    """
+    for weight_name in weight_attr_names(module):
+        quantizer = representative_weight_quantizer(module, weight_name)
+        if ExportFormatRegistry.format_of(quantizer) is not None:
+            raise NotImplementedError(
+                f"The built-in export cannot pack this {type(module).__name__}: backend "
+                f"{quantizer.backend!r} quantizes its {weight_name} in a format of "
+                "ExportFormatRegistry, which only an ExportModuleRegistry handler can pack; "
+                "register one with prepend=True."
+            )
+
+
 def _dispatch_export_handler(name: str, sub_module: nn.Module, ctx: ExportContext) -> None:
     """QLoRA skip, unpack-weight preprocessing, and handler dispatch for one module."""
     if ctx.is_modelopt_qlora and hasattr(sub_module, "base_layer"):
@@ -932,6 +951,8 @@ def _dispatch_export_handler(name: str, sub_module: nn.Module, ctx: ExportContex
     handler = ExportModuleRegistry.match(sub_module)
     if handler is not None:
         handler(name, sub_module, ctx)
+    else:
+        _refuse_registered_formats(sub_module)
 
 
 def _resolve_export_dtype(model: nn.Module, dtype: torch.dtype | None) -> torch.dtype:
@@ -1156,7 +1177,7 @@ def _diffusion_quantization_target_types(model: nn.Module) -> list[str]:
     return sorted(target_types)
 
 
-@ExportModuleRegistry.reading_declared_formats()
+@ExportFormatRegistry.use_formats()
 def _export_transformers_checkpoint(
     model: nn.Module,
     dtype: torch.dtype | None = None,
@@ -2163,7 +2184,7 @@ def _no_gather_export_asked() -> bool:
     return env.fsdp2_export() == "nogather"
 
 
-@ExportModuleRegistry.reading_declared_formats()
+@ExportFormatRegistry.use_formats()
 def export_hf_checkpoint(
     model: Any,
     dtype: torch.dtype | None = None,

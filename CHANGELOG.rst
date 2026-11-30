@@ -26,7 +26,7 @@ Changelog
 *Quantization - Export & Deployment*
 
 - ``examples/hf_ptq/convert_ggml_to_int8.py`` now also converts GGML exports that hold other formats (FP8, NVFP4, KV cache quantization): their GGML layers become ModelOpt ``INT8_PB_WO`` layers beside the rest of the export, which vLLM newer than 0.34.0 serves. Exports with only GGML layers still become compressed-tensors, and fused MoE experts now convert in both.
-- ``ExportModuleRegistry.register`` takes ``export_format``, an ``ExportFormat`` declaring the quantization format and block size its handler writes, so that ``export_hf_checkpoint`` (``examples/hf_ptq/hf_ptq.py``) and ``examples/llm_qat/export.py`` export models that a custom quantization backend (``register_quant_backend``) quantizes with a ``num_bits`` of its own, instead of failing with ``Unsupported quantizer``. Other exporters, such as ``--vllm_fakequant_export``, the layerwise export and the Megatron export, ignore it.
+- Add ``ExportFormatRegistry``: ``ExportFormatRegistry.register(backend, export_format)`` gives the quantization format and block size of the weights that a custom quantization backend (``register_quant_backend``) quantizes with a ``num_bits`` of its own, as an ``ExportFormat`` or a function of the weight quantizer. With an ``ExportModuleRegistry`` handler that packs those weights, ``export_hf_checkpoint`` (``examples/hf_ptq/hf_ptq.py``) and ``examples/llm_qat/export.py`` then export such models instead of raising ``Unsupported quantizer``. Other exporters, such as ``--vllm_fakequant_export``, the layerwise export and the Megatron export, ignore these formats.
 
 *Quantization - Recipes*
 

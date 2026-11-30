@@ -24,9 +24,13 @@ buffers for a module without changing its class.
 Preparation and export use separate registries because they have independent matching
 precedence. Registering a handler for a new module type replaces what previously required
 editing if/elif chains inside ``unified_export_hf.py``.
+
+``ExportFormatRegistry`` dispatches nothing: it maps a custom quantization backend to the format of
+its weights, which format detection reads instead of the quantizer's ``num_bits``.
 """
 
 import contextlib
+import warnings
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -40,8 +44,10 @@ if TYPE_CHECKING:
     from modelopt.torch.quantization.utils.core_utils import ModuleNames
 
 __all__ = [
+    "BackendExportFormat",
     "ExportContext",
     "ExportFormat",
+    "ExportFormatRegistry",
     "ExportHandler",
     "ExportModuleRegistry",
     "PrepareMoEInputsRegistry",
@@ -91,7 +97,7 @@ ExportHandler = Callable[[str, nn.Module, ExportContext], None]
 
 @dataclass(frozen=True, kw_only=True)
 class ExportFormat:
-    """The format in which an :data:`ExportModuleRegistry` handler writes the weights it exports."""
+    """The format in which export writes the weights of a custom quantization backend."""
 
     quantization_format: str
     """A format of :mod:`~modelopt.torch.export.quant_format`, such as ``w4a16_nvfp4``."""
@@ -111,7 +117,7 @@ class ExportFormat:
             or self.block_size < 0
         ):
             raise ValueError(f"block_size must be an int >= 0, got {self.block_size!r}")
-        # Check the declaration against the config entry that export writes for it, which also
+        # Check the format against the config entry that export writes for it, which also
         # checks the block size of a GGML or MXFP8 format. quant_utils imports this module.
         from .quant_utils import process_layer_quant_config
 
@@ -131,6 +137,10 @@ class ExportFormat:
                 f"block_size must be {'> 0' if 'group_size' in config else '0'} for "
                 f"{self.quantization_format}, got {self.block_size}"
             )
+
+
+# The format of a backend's weights, or a function of the weight quantizer that returns it or None.
+BackendExportFormat = ExportFormat | Callable[[nn.Module], ExportFormat | None]
 
 
 class _ExportHandlerRegistryCls:
@@ -212,53 +222,40 @@ class _ExportHandlerRegistryCls:
         return None
 
 
-# Whether an export that reads the formats that ExportModuleRegistry handlers declare is running.
-_READING_DECLARED_FORMATS: ContextVar[bool] = ContextVar("reading_declared_formats", default=False)
-# Whether ExportModuleRegistry is matching a module: format detection that a predicate calls then
-# reads the module's quantizers instead of matching again, so a predicate decides the same each time.
-_MATCHING_HANDLERS: ContextVar[bool] = ContextVar("matching_handlers", default=False)
+# Whether the export running uses the formats in ExportFormatRegistry.
+_USING_FORMATS: ContextVar[bool] = ContextVar("using_export_formats", default=False)
 
 
-class _ExportModuleRegistryCls(_ExportHandlerRegistryCls):
-    """The registry of the whole-model export walk, whose handlers can declare their format."""
+class _ExportFormatRegistryCls:
+    """The formats in which export writes the weights of custom quantization backends."""
 
     def __init__(self) -> None:
-        super().__init__()
-        # The format each handler declares, by the identity that re-registering it replaces it by.
-        self._declared: dict[tuple[str, str], ExportFormat] = {}
+        self._formats: dict[str, BackendExportFormat] = {}
 
-    def register(
-        self,
-        *keys: type | str,
-        predicate: Callable[[nn.Module], bool] | None = None,
-        prepend: bool = False,
-        export_format: ExportFormat | None = None,
-    ) -> Callable[[ExportHandler], ExportHandler]:
-        """Return a decorator registering a handler function.
+    def register(self, backend: str, export_format: BackendExportFormat) -> None:
+        """Register the format in which export writes the weights that ``backend`` quantizes.
 
-        Keys, ``predicate`` and ``prepend`` match as in the other registries. ``export_format``
-        (an :class:`ExportFormat`) declares the format in which the handler writes the quantized
-        weights of the modules it exports. The exports that read declared formats then take the
-        format and block size of such a module, and with them its quantization config, from this
-        entry instead of from the module's quantizers, as long as the module's weight quantizer is
-        enabled. The entry applies only to the modules it matches first, so register it with
-        ``prepend=True``. These exports then run the predicates of the entries during format
-        detection. Format detection that a predicate calls reads the module's quantizers, which
-        raises ``Unsupported quantizer`` for a backend's own ``num_bits``, so such a predicate must
-        rule out the backend's modules or be matched after the entry that declares their format.
-
-        Declare the format for weights that a custom quantization backend (see
+        A custom quantization backend (see
         :func:`~modelopt.torch.quantization.nn.modules.tensor_quantizer.register_quant_backend`)
         quantizes with a ``num_bits`` of its own, such as a string, which tells export nothing of
-        how to store them, so that it raises ``NotImplementedError: Unsupported quantizer``. The
-        declared format covers the whole module, its input quantization included: ``w4a16_nvfp4``
-        for NVFP4 weights with unquantized inputs, ``nvfp4`` with NVFP4 inputs, and, as format
-        detection gives, ``nvfp4_awq`` for either when the input quantizer holds an AWQ
-        ``pre_quant_scale``: export decides from an AWQ format whether to fold that scale and unify
-        it across the layers that share an input.
+        how to store the weights, so that it raises ``NotImplementedError: Unsupported
+        quantizer``. The exports that use these formats take the format and block size of an
+        enabled weight quantizer of ``backend``, and with them its layer's quantization config,
+        from ``export_format``: an :class:`ExportFormat`, or a function that takes the weight
+        quantizer and returns an :class:`ExportFormat`, or ``None`` to leave that quantizer
+        unsupported. For fused experts, the function takes the first expert's quantizer.
+        Registering ``backend`` again replaces its format, with a warning.
 
-        The handler writes the packed weight and every scale of the format, the input scale
-        included. Export itself writes the input quantizer's ``pre_quant_scale``. The handler
+        The format covers the whole layer, its input quantization included: ``w4a16_nvfp4`` for
+        NVFP4 weights with unquantized inputs, ``nvfp4`` with NVFP4 inputs, and, as format detection
+        gives, ``nvfp4_awq`` for either when the input quantizer holds an AWQ ``pre_quant_scale``:
+        export decides from an AWQ format whether to fold that scale and unify it across the layers
+        that share an input.
+
+        Only an :data:`ExportModuleRegistry` handler can pack these weights: the export refuses a
+        module with such weights that a built-in handler or no handler gets. Register one with
+        ``prepend=True``. It writes the packed weight and every scale of the format, the input
+        scale included; export itself writes the input quantizer's ``pre_quant_scale``. The handler
         receives each module after the usual export preprocessing, which can change it: it can
         merge the ``amax`` of layers that share an input, such as q/k/v and an MoE expert's gate and
         up projections, and fold a pre-quant scale (AWQ) into the preceding layernorm or linear,
@@ -268,87 +265,82 @@ class _ExportModuleRegistryCls(_ExportHandlerRegistryCls):
         unit's weight-update window and fused experts kept fused, or raise.
 
         Only ``export_hf_checkpoint`` and ``_export_transformers_checkpoint``
-        (``examples/llm_qat/export.py``) read a declared format (see
-        :meth:`reading_declared_formats`). The other exporters, such as
-        ``export_hf_vllm_fq_checkpoint``, the Megatron export and the layerwise export, ignore it
-        and export these modules as they would without it, which for a ``num_bits`` of the
-        backend's own means that they raise ``Unsupported quantizer``.
+        (``examples/llm_qat/export.py``) use these formats (see :meth:`use_formats`). The other
+        exporters, such as ``export_hf_vllm_fq_checkpoint``, the Megatron export and the layerwise
+        export, ignore them, so that they raise ``Unsupported quantizer`` for these weights.
 
         Usage::
 
             register_quant_backend("my_backend", my_fake_quant)
-
-
-            @ExportModuleRegistry.register(
-                predicate=has_my_backend_weights,
-                prepend=True,
-                export_format=ExportFormat(
-                    quantization_format=QUANTIZATION_W4A16_NVFP4, block_size=16
-                ),
+            ExportFormatRegistry.register(
+                "my_backend",
+                ExportFormat(quantization_format=QUANTIZATION_W4A16_NVFP4, block_size=16),
             )
+
+
+            @ExportModuleRegistry.register(predicate=has_my_backend_weights, prepend=True)
             def _export_my_backend(name, module, ctx): ...
         """
-        if export_format is not None and not isinstance(export_format, ExportFormat):
-            raise TypeError(f"export_format must be an ExportFormat, got {export_format!r}")
-        register = super().register(*keys, predicate=predicate, prepend=prepend)
+        if not isinstance(backend, str) or not backend:
+            raise ValueError(f"backend must be a non-empty string, got {backend!r}")
+        if not isinstance(export_format, ExportFormat) and not callable(export_format):
+            raise TypeError(
+                f"export_format must be an ExportFormat or a function, got {export_format!r}"
+            )
+        if backend in self._formats:
+            warnings.warn(f"Overwriting the export format of backend {backend!r}")
+        self._formats[backend] = export_format
 
-        def decorator(handler: ExportHandler) -> ExportHandler:
-            identity = (handler.__module__, handler.__qualname__)
-            self._declared.pop(identity, None)
-            if export_format is not None:
-                self._declared[identity] = export_format
-            return register(handler)
+    def unregister(self, backend: str) -> None:
+        """Remove the format of ``backend``, if it has one."""
+        self._formats.pop(backend, None)
 
-        return decorator
+    def __contains__(self, backend: object) -> bool:
+        """Whether ``backend`` has a format."""
+        return backend in self._formats
 
     @contextlib.contextmanager
-    def reading_declared_formats(self, *, reading: bool = True) -> Iterator[None]:
-        """Mark whether the export running inside reads the formats that these handlers declare.
+    def use_formats(self) -> Iterator[None]:
+        """Use these formats in the export running inside.
 
         ``export_hf_checkpoint`` and ``_export_transformers_checkpoint`` run inside it. Outside it,
-        or inside it with ``reading=False``, :meth:`declared_format` returns ``None``, so that every
-        other exporter exports a module as it would if no format were declared. ``reading=False``
-        marks a part of such an export that reads none: ``LayerwiseExporter.finalize``, which
-        ``export_hf_checkpoint`` calls to finish a layerwise export.
+        :meth:`format_of` returns ``None``, so that every other exporter exports a weight as it
+        would if no format were registered.
         """
-        token = _READING_DECLARED_FORMATS.set(reading)
+        token = _USING_FORMATS.set(True)
         try:
             yield
         finally:
-            _READING_DECLARED_FORMATS.reset(token)
+            _USING_FORMATS.reset(token)
 
-    def declared_format(self, module: nn.Module) -> ExportFormat | None:
-        """Return the format that the handler exporting ``module`` declares, or ``None``.
+    @property
+    def in_use(self) -> bool:
+        """Whether the export running uses these formats (see :meth:`use_formats`)."""
+        return _USING_FORMATS.get()
 
-        ``None`` too outside :meth:`reading_declared_formats`.
+    def format_of(self, quantizer: nn.Module | None) -> ExportFormat | None:
+        """Return the format of the weights that ``quantizer`` quantizes, or ``None``.
+
+        ``None`` too for a missing or disabled quantizer, and outside :meth:`use_formats`.
         """
-        if not _READING_DECLARED_FORMATS.get():
+        if not self.in_use or not getattr(quantizer, "is_enabled", False):
             return None
-        return self._find_declared_format(module)
-
-    def _find_declared_format(self, module: nn.Module) -> ExportFormat | None:
-        """Return the format that the handler exporting ``module`` declares, in any export."""
-        # Format detection calls this for every quantized layer: match only if a format is declared.
-        if not self._declared or _MATCHING_HANDLERS.get():
-            return None
-        handler = self.match(module)
-        if handler is None:
-            return None
-        return self._declared.get((handler.__module__, handler.__qualname__))
-
-    def match(self, module: nn.Module) -> ExportHandler | None:
-        """Return the first registered handler matching ``module``, or ``None``.
-
-        Format detection that a predicate calls reads the module's quantizers.
-        """
-        token = _MATCHING_HANDLERS.set(True)
-        try:
-            return super().match(module)
-        finally:
-            _MATCHING_HANDLERS.reset(token)
+        backend = getattr(quantizer, "backend", None)
+        entry = self._formats.get(backend or "")
+        if entry is None or isinstance(entry, ExportFormat):
+            return entry
+        export_format = entry(quantizer)
+        if export_format is not None and not isinstance(export_format, ExportFormat):
+            raise TypeError(
+                f"The export format function of backend {backend!r} returned {export_format!r}, "
+                "not an ExportFormat or None"
+            )
+        return export_format
 
 
 # Matches an MoE block's ``.experts`` container; the handler receives the enclosing block.
 PrepareMoEInputsRegistry = _ExportHandlerRegistryCls()
 # Matches and passes the same module to the handler during the whole-model export walk.
-ExportModuleRegistry = _ExportModuleRegistryCls()
+ExportModuleRegistry = _ExportHandlerRegistryCls()
+# The formats of the weights of custom quantization backends, by backend name.
+ExportFormatRegistry = _ExportFormatRegistryCls()

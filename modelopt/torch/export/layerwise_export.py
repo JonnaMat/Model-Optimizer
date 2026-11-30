@@ -46,7 +46,7 @@ from .quant_utils import (
     get_quantization_format,
     seed_carried_over_exclusions,
 )
-from .registry import ExportContext, ExportModuleRegistry, PrepareMoEInputsRegistry
+from .registry import ExportContext, PrepareMoEInputsRegistry
 from .unified_export_hf import (
     _dispatch_export_handler,
     _fuse_shared_input_modules,
@@ -365,9 +365,6 @@ class LayerwiseExporter:
             self._ctx.model, input_to_linear, quantization_format=layer_format
         )
 
-    # Calibration packed the layers, and bind() took the quant config, without declared formats:
-    # pack the tail the same way, also under export_hf_checkpoint.
-    @ExportModuleRegistry.reading_declared_formats(reading=False)
     def finalize(self, extra_state_dict: dict[str, torch.Tensor] | None = None) -> dict:
         """Export the tail, write the config artifacts, and index all shards.
 
