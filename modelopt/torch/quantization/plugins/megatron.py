@@ -16,9 +16,11 @@
 """Support quantization for megatron linear layers."""
 
 import ast
+import dataclasses
 import importlib
 import inspect
 import io
+import math
 import re
 import textwrap
 import types
@@ -32,6 +34,7 @@ import megatron.core.transformer.mlp as megatron_mlp
 import megatron.core.transformer.moe.experts as megatron_moe
 import megatron.core.transformer.moe.shared_experts as megatron_shared_experts
 import torch
+from megatron.core.dist_checkpointing.mapping import ShardedTensorFactory
 from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelGroupedLinear,
@@ -51,6 +54,7 @@ from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from megatron.core.utils import get_pg_rank, get_pg_size, get_tensor_model_parallel_group_if_none
 
 from modelopt.torch.opt.dynamic import DynamicModule
+from modelopt.torch.opt.plugins.mcore_dist_checkpointing import _defer_layout
 from modelopt.torch.opt.plugins.megatron import (
     _MegatronMLP,
     ensure_metadata_has_dp_cp_group,
@@ -240,11 +244,43 @@ def quant_module_get_extra_state(self) -> dict:
         # What sharded_state_dict() writes unless a 0.49.0rc0 checkpoint's layout was read (it stays
         # until forgotten or the next read).
         extra_state["modelopt_swiglu_ggml_pins"] = True
+    if _saves_swiglu_rows(self):
+        # This gated linear_fc1's per-row weight quantizer state is saved in Megatron's SwiGLU layout.
+        extra_state["modelopt_swiglu_quantizer_state"] = True
+    elif "_modelopt_mlp" in self.__dict__ and self.__dict__.get("_legacy_swiglu_tp_ratios"):
+        # This plan saves it in a legacy checkpoint's layout (see _legacy_swiglu_factory): record the
+        # sizes that checkpoint saved it at.
+        ratios = self._legacy_swiglu_tp_ratios
+        extra_state["modelopt_swiglu_legacy_numels"] = {k: n for k, (_, n) in ratios.items()}
 
     # Handle real_quantizer_state and q_tensor_state
     extra_state.update(real_quant_module_get_extra_state(self))
 
     return extra_state
+
+
+def _saves_swiglu_rows(module) -> bool:
+    """Whether ``module``'s save plan puts per-row weight quantizer state in the SwiGLU layout.
+
+    As its gated MLP's plan decides (``_QuantMegatronMLP._is_swiglu_state``).
+    """
+    mlp = module.__dict__.get("_modelopt_mlp")
+    quantizer = getattr(module, "weight_quantizer", None)
+    if mlp is None or quantizer is None or not mlp.config.gated_linear_unit:
+        return False
+    keys = (f"linear_fc1.weight_quantizer.{name}" for name, _ in quantizer.named_buffers())
+    return any(_PER_ROW_STATE.match(key) and mlp._is_swiglu_state(key, None) for key in keys)
+
+
+def _has_swiglu_rows(tensor: torch.Tensor, rows: int) -> bool:
+    """Whether ``tensor`` has a gated linear_fc1 weight's ``rows``: gate, then up.
+
+    Each row's blocks may be flattened (e.g. compressed INT4 AWQ's scale); per-tensor or
+    per-column state has no rows, nor TRT-LLM's NVFP4 scale, flat uint8 in CUTLASS's tile order.
+    """
+    if tensor.dtype == torch.uint8 and tensor.dim() == 1:
+        return False
+    return tensor.dim() > 0 and tensor.shape[0] >= rows and tensor.shape[0] % rows == 0
 
 
 def real_quant_module_set_extra_state(self, state: Any):
@@ -344,6 +380,16 @@ def quant_module_set_extra_state(self, state: Any):
                 maybe_promote_nvfp4_static_quantizer(module, quantizer_substate)
                 module.set_from_modelopt_state(quantizer_substate, properties_only=False)
         self.modelopt_post_restore()
+    try:
+        layout = _swiglu_layout(self, state)
+    except Exception as e:
+        # A sharded restore raises it on every rank once each has read its own layouts.
+        if not _defer_layout(e):
+            raise
+    else:
+        apply_layout = partial(_note_swiglu_layout, self, layout)
+        if not _defer_layout(apply_layout, self, layout):
+            apply_layout()
 
     # Handle real_quantizer_state and q_tensor_state
     real_quant_module_set_extra_state(self, state)
@@ -636,11 +682,13 @@ class _MegatronParallelLinear(_ParallelLinear):
     def modelopt_read_checkpoint_layout(self, state: dict, check_only: bool = False):
         """Read how a checkpoint loaded into this converted module laid out its state.
 
-        Return the layout (whether 0.49.0rc0's), which ``modelopt_apply_checkpoint_layout`` notes.
-        Raise, leaving the noted layout unchanged, if this module can't load the checkpoint's
-        state; ``check_only`` only skips noting the layout.
+        Return the layout, which ``modelopt_apply_checkpoint_layout`` notes: whether its GGML pins
+        are in 0.49.0rc0's layout, and how it laid out per-row state (see ``_swiglu_layout``). Raise,
+        leaving the noted layout unchanged, if this module can't load the checkpoint's state;
+        ``check_only`` only skips noting the layout.
         """
         legacy = "modelopt_swiglu_ggml_pins" not in state
+        layout = (legacy, _swiglu_layout(self, state))
         saved = state.get("modelopt_quantizer_state") or {}
         names = {name for _, _, name in self._weight_quantizer_leaves()}
         for name, substate in saved.items():
@@ -667,12 +715,57 @@ class _MegatronParallelLinear(_ParallelLinear):
             leaves.append((weight, substate))
         self._check_pin_reshard(leaves, legacy)
         if not check_only:
-            self.modelopt_apply_checkpoint_layout(legacy)
-        return legacy
+            self.modelopt_apply_checkpoint_layout(layout)
+        return layout
 
-    def modelopt_apply_checkpoint_layout(self, layout: bool):
+    def modelopt_apply_checkpoint_layout(self, layout: tuple):
         """Plan keys in the layout ``modelopt_read_checkpoint_layout`` read, until forgotten."""
-        self._legacy_ggml_pin_layout = layout
+        self._legacy_ggml_pin_layout, rows = layout
+        _note_swiglu_layout(self, rows)
+
+    def modelopt_check_saved_tensors(self, saved: set[str], layout=None):
+        """Raise if the checkpoint saves per-row state (by name under this module) its load won't request.
+
+        E.g. a tensor whose metadata its extra state lacks, gate and up rows (``_w``/``_v``) of state
+        this module holds without rows (e.g. quantized per tensor), or, given the ``layout`` it read
+        (see ``_swiglu_layout``), a row buffer saved under the other layout's keys than it selects.
+        """
+        mlp = self.__dict__.get("_modelopt_mlp")
+        if mlp is None or not mlp.config.gated_linear_unit:
+            return
+        buffers = dict(self.named_buffers())
+        rows = _swiglu_row_buffers(self)
+        if layout is not None:
+            for buffer in rows:
+                split = {f"{buffer}_w", f"{buffer}_v"}
+                requested = {buffer} if layout[0] else split
+                found = ({buffer} | split) & saved
+                if found and not requested <= found:
+                    raise ValueError(
+                        f"The checkpoint saves this gated linear_fc1's {buffer} as "
+                        f"{sorted(found)}, but the layout it records has the load request "
+                        f"{sorted(requested)} (e.g. leaves saved in different layouts)."
+                    )
+        for name in saved:
+            buffer = re.sub(r"_[wv]$", "", name)
+            if not _PER_ROW_STATE.match(f"linear_fc1.{buffer}"):
+                continue
+            if buffer not in buffers:
+                raise ValueError(
+                    f"The checkpoint saves {name} for this gated linear_fc1, which has no buffer to "
+                    "load it into (its saved state records no metadata for it, or a failed restore "
+                    "left it out)."
+                )
+            if name != buffer and buffer not in rows:
+                raise ValueError(
+                    f"The checkpoint saves {name}, gate and up rows of this gated linear_fc1's "
+                    f"{buffer}, which this model holds without rows (e.g. quantized per tensor): "
+                    "its load wouldn't request them. Load it into a model quantized alike."
+                )
+
+    def modelopt_row_state_geometry(self, state: dict | None = None):
+        """This module's per-row weight quantizer state as its plan places it (see ``_row_geometry``)."""
+        return _row_geometry(self, state)
 
     def _process_quantizer_amax(self, k, v, quantizer_state_dict):
         if v.ndim == 4:
@@ -755,6 +848,8 @@ class _MegatronParallelLinear(_ParallelLinear):
         or a load, which can stop on one rank only: TP peers then still plan the same keys.
         """
         self._legacy_ggml_pin_layout = False
+        self._legacy_swiglu_quantizer_state = None
+        self.__dict__.pop("_legacy_swiglu_tp_ratios", None)
 
 
 @QuantModuleRegistry.register(
@@ -837,6 +932,15 @@ class _MegatronRowParallelLinear(_MegatronParallelLinear):
         return shard_axis_dict
 
 
+# A gated linear_fc1's own per-row weight quantizer state, by checkpoint key.
+_PER_ROW_STATE = re.compile(r".*linear_fc1\.weight_quantizer\.(\d+\.)*_(amax|scale)$")
+
+# TODO(OMNIML-6311): Save it in Megatron's SwiGLU layout (TP-invariant) by default once
+# Megatron-Bridge's and Megatron-LM's own loaders read a checkpoint's layout. Until then it is saved
+# as before, and ModelOpt's restores read both layouts.
+_SAVE_SWIGLU_ROWS = False
+
+
 @QuantModuleRegistry.register(
     {
         megatron_mlp.MLP: "megatron_MegatronMLP",
@@ -848,8 +952,8 @@ class _QuantMegatronMLP(_MegatronMLP):
     """Module to support special handling of `linear_fc1` in `sharded_state_dict()` of MCore `MLP`."""
 
     _modelopt_state_keys = [
-        r"weight_quantizer\.(\d+\.)*_amax$",
-        r"weight_quantizer\.(\d+\.)*_scale$",
+        # linear_fc1's own weight quantizer (not, e.g., a PEFT LoRA adapter's inside it).
+        _PER_ROW_STATE.pattern,
         # GGML pins have the weight's rows, so a gated linear_fc1's split into gate and up rows too.
         rf".*weight_quantizer\.(\d+\.)*{PINNED_PAYLOAD_PREFIX}\w+$",
     ]
@@ -863,6 +967,9 @@ class _QuantMegatronMLP(_MegatronMLP):
         super()._setup()
         # Lets linear_fc1 tell 0.49.0rc0's pin layout apart (see quant_module_set_extra_state).
         self._quantized_fc1._modelopt_gated_fc1 = self.config.gated_linear_unit
+        # linear_fc1 records the layout this plan saves its state in (see _saves_swiglu_rows). Not a
+        # submodule: set past nn.Module's registration.
+        object.__setattr__(self._quantized_fc1, "_modelopt_mlp", self)
 
     def _is_swiglu_state(self, key, sharded_tensor) -> bool:
         # 0.49.0rc0 saved a gated linear_fc1's pins like any column-parallel state.
@@ -876,7 +983,27 @@ class _QuantMegatronMLP(_MegatronMLP):
             self, megatron_shared_experts.SharedExpertMLP
         ):
             return False
-        return super()._is_swiglu_state(key, sharded_tensor)
+        if PINNED_PAYLOAD_PREFIX in key:
+            return super()._is_swiglu_state(key, sharded_tensor)
+        # Legacy checkpoints have only linear_fc1's per-row quantizer state in the old layout (e.g.
+        # not LoRA's B). Without a checkpoint's layout to plan, the module's own (_SAVE_SWIGLU_ROWS).
+        legacy = getattr(self._quantized_fc1, "_legacy_swiglu_quantizer_state", None)
+        if legacy is None:
+            legacy = not _SAVE_SWIGLU_ROWS
+        return self._is_swiglu_row_state(key, sharded_tensor) and not (
+            _PER_ROW_STATE.match(key) and legacy
+        )
+
+    def _is_swiglu_row_state(self, key, sharded_tensor) -> bool:
+        if not super()._is_swiglu_state(key, sharded_tensor):
+            return False
+        # Classified by the quantizer's own buffer, before the save reshapes it (e.g. a per-input-
+        # channel amax is saved viewed as rows).
+        fc1 = self._quantized_fc1
+        tensor = dict(fc1.named_buffers()).get(key.rpartition("linear_fc1.")[2])
+        if tensor is None and sharded_tensor is not None:
+            tensor = sharded_tensor.data
+        return tensor is not None and _has_swiglu_rows(tensor, fc1.weight.shape[0])
 
     def _forces_singleton_local_shards(self) -> bool:
         # A shared expert plans its other state as unconverted, with the caller's setting.
@@ -886,6 +1013,183 @@ class _QuantMegatronMLP(_MegatronMLP):
         # Pins in this layout never share 0.49.0rc0's keys (same global shape, other row order), so
         # a load that skips reading the layout fails rather than misplacing rows.
         return PINNED_PAYLOAD_PREFIX in key
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
+        # A legacy checkpoint saved at another TP size (see _swiglu_layout).
+        tp_ratios = getattr(self._quantized_fc1, "_legacy_swiglu_tp_ratios", None)
+        if self.config.gated_linear_unit and tp_ratios:
+            for k, v in sharded_state_dict.items():
+                name = k.rpartition("linear_fc1.")[2]
+                if name in tp_ratios and self._is_swiglu_row_state(k, v):
+                    sharded_state_dict[k] = _legacy_swiglu_factory(v, *tp_ratios[name])
+        return sharded_state_dict
+
+
+def _note_swiglu_layout(module, layout):
+    module._legacy_swiglu_quantizer_state, module._legacy_swiglu_tp_ratios = layout
+
+
+def _swiglu_layout(module, state) -> tuple[bool, dict[str, tuple[int, int]] | None]:
+    """How ``state``'s checkpoint laid out a gated linear_fc1's per-row quantizer state.
+
+    Whether in the legacy layout, and if so the per-row state it saved at another TP size. Raises if
+    the checkpoint's sizes can't place this module's rows; ModelOpt's restores then raise on every
+    rank before any module notes its layout.
+    """
+    # TODO(OMNIML-6311): Drop the legacy layout only once the SwiGLU writer has been the default for a
+    # release (the default writer still saves it). Not while a shared expert converted for its GGML
+    # pins only records no layout: it loads through this path, which puts its rows right at another
+    # TP size.
+    if "modelopt_swiglu_quantizer_state" in state:
+        return False, None
+    saved_numels = {
+        f"{name}.{buffer}": math.prod(meta["shape"])
+        for name, substate in (state.get("modelopt_quantizer_state") or {}).items()
+        if name.split(".")[0] == "weight_quantizer"
+        for buffer, meta in substate.get("_pytorch_state_metadata", {}).get("buffers", {}).items()
+        if buffer in ("_amax", "_scale") and "shape" in meta
+    }
+    # Saved in an older checkpoint's layout (see quant_module_get_extra_state).
+    saved_numels.update(state.get("modelopt_swiglu_legacy_numels", {}))
+    # State saved at another TP size, by key: tp_size * numel // saved_numel ranks saved it.
+    numels = _weight_quantizer_numels(module)
+    for name, rows in _swiglu_row_buffers(module).items():
+        _check_saved_numel(name, rows, numels[name], saved_numels.get(name), _tp_size(module))
+    return True, {
+        name: (numels[name], saved)
+        for name, saved in saved_numels.items()
+        if numels.get(name, saved) != saved
+    }
+
+
+def _swiglu_row_buffers(module) -> dict[str, int]:
+    """A gated linear_fc1's per-row weight quantizer buffers, by state-dict name: its rows."""
+    mlp = module.__dict__.get("_modelopt_mlp")
+    quantizer = getattr(module, "weight_quantizer", None)
+    if mlp is None or quantizer is None or not mlp.config.gated_linear_unit:
+        return {}
+    # Rows of linear_fc1 itself: a flattened buffer (e.g. a compressed INT4 scale) has more entries.
+    return {
+        name: module.weight.shape[0]
+        for name, buffer in quantizer.named_buffers(prefix="weight_quantizer")
+        if _PER_ROW_STATE.match(f"linear_fc1.{name}")
+        and mlp._is_swiglu_row_state(f"linear_fc1.{name}", None)
+    }
+
+
+def _row_geometry(module, state=None) -> tuple:
+    """A gated linear_fc1's per-row weight quantizer buffers: each one's shape and whether it has rows.
+
+    With ``state``, also the shapes it saved them in. Peers holding the same module compare it: a
+    buffer one rebuilt per-tensor and another per-row plans a replicated value on one and a row
+    shard on the other, under the same key.
+    """
+    mlp = module.__dict__.get("_modelopt_mlp")
+    quantizer = getattr(module, "weight_quantizer", None)
+    if mlp is None or quantizer is None or not mlp.config.gated_linear_unit:
+        return ()
+    rows = _swiglu_row_buffers(module)
+    live = tuple(
+        sorted(
+            (name, tuple(buffer.shape), name in rows)
+            for name, buffer in quantizer.named_buffers(prefix="weight_quantizer")
+            if _PER_ROW_STATE.match(f"linear_fc1.{name}")
+        )
+    )
+    saved = tuple(
+        sorted(
+            (f"{name}.{buffer}", tuple(meta.get("shape", ())))
+            for name, substate in ((state or {}).get("modelopt_quantizer_state") or {}).items()
+            if name.split(".")[0] == "weight_quantizer"
+            for buffer, meta in substate.get("_pytorch_state_metadata", {})
+            .get("buffers", {})
+            .items()
+            if buffer in ("_amax", "_scale")
+        )
+    )
+    return live, saved
+
+
+def _tp_size(module) -> int:
+    """The tensor-parallel size gated ``module``'s state is sharded at: its MLP's (expert TP for experts)."""
+    group = getattr(module.__dict__.get("_modelopt_mlp"), "tp_group", None)
+    if group is None:
+        return mcore_parallel.get_tensor_model_parallel_world_size()
+    return get_pg_size(group)
+
+
+def _check_saved_numel(name: str, rows: int, numel: int, saved: int | None, tp_size: int):
+    """Raise unless a legacy checkpoint's ``saved`` size of per-row state ``name`` places its rows.
+
+    That is, as ``_legacy_swiglu_factory`` plans them: ``rows`` gate and up rows of this rank's
+    ``numel``, saved by a whole number of ranks, in blocks both sizes hold whole.
+    """
+    saved_tp_size = tp_size * numel // saved if saved and saved > 0 else 0
+    if not saved_tp_size or saved_tp_size * saved != tp_size * numel:
+        raise ValueError(
+            f"The checkpoint records no usable size for {name} ({saved}) to place its rows at "
+            f"tensor parallelism {tp_size}."
+        )
+    held = math.lcm(tp_size, saved_tp_size) // tp_size
+    if rows % (2 * held):
+        raise ValueError(
+            f"{name}'s {rows} gate and up rows don't split into the blocks of the checkpoint's "
+            f"tensor parallelism {saved_tp_size}."
+        )
+
+
+def _weight_quantizer_numels(module) -> dict[str, int]:
+    """Size of each weight quantizer buffer of ``module``, by state-dict name."""
+    quantizer = getattr(module, "weight_quantizer", None)
+    if quantizer is None:
+        return {}
+    return {name: b.numel() for name, b in quantizer.named_buffers(prefix="weight_quantizer")}
+
+
+def _legacy_swiglu_factory(sharded_tensor, numel, saved_numel):
+    """Plan a gated ``linear_fc1``'s row state in a legacy checkpoint's layout at another TP size.
+
+    Legacy checkpoints shard it like any column-parallel state, as each saving rank's ``[gate, up]``
+    rows. This rank's gate and up rows are planned as blocks at their offsets in that layout, so a
+    load fills them, and a save (e.g. after a load that failed before its plan) writes them there.
+    """
+    axis = sharded_tensor.prepend_axis_num
+    tp_size = sharded_tensor.axis_fragmentations[axis]
+    tp_rank = sharded_tensor.global_offset[axis] // sharded_tensor.local_shape[0]
+    saved_tp_size = tp_size * numel // saved_numel
+    # Gate (and up) rows in blocks that this rank and each saving rank hold whole.
+    blocks = math.lcm(tp_size, saved_tp_size)
+    held, saved = blocks // tp_size, blocks // saved_tp_size
+    rows = sharded_tensor.local_shape[0] // (2 * held)
+
+    def build_fn(key, data, replica_id, flattened_range):
+        shards = []
+        for half in range(2):
+            for i in range(held):
+                block = tp_rank * held + i
+                offset = list(sharded_tensor.global_offset)
+                offset[axis] = ((2 * (block // saved) + half) * saved + block % saved) * rows
+                fragmentations = list(sharded_tensor.axis_fragmentations)
+                fragmentations[axis] = 2 * blocks
+                local = data.narrow(0, (half * held + i) * rows, rows)
+                # Megatron may remap the factory's key (e.g. to global layer numbers under PP).
+                shards.append(
+                    dataclasses.replace(
+                        sharded_tensor,
+                        key=key,
+                        data=local,
+                        local_shape=tuple(local.shape),
+                        global_offset=tuple(offset),
+                        axis_fragmentations=tuple(fragmentations),
+                        replica_id=replica_id,
+                    )
+                )
+        return shards
+
+    return ShardedTensorFactory(
+        sharded_tensor.key, sharded_tensor.data, build_fn, torch.cat, sharded_tensor.replica_id
+    )
 
 
 class _RealQuantMegatronParallelLinear(RealQuantLinear):

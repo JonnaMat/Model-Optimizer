@@ -16,6 +16,7 @@
 
 import fnmatch
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -326,3 +327,117 @@ def test_qad(tmp_path: Path, num_gpus, create_student, lora_rank, full_rank):
         state = torch.load(fakequant_path / "quantizer_state.pth", weights_only=True)
         assert any(name.endswith("k_bmm_quantizer") for name in recipe["quantizers"])
         assert {key.rpartition(".")[0] for key in state} <= recipe["quantizers"].keys()
+
+
+# Imported by every process of a run whose PYTHONPATH starts with its directory: once ModelOpt's
+# Megatron plugin loads (not before, as some processes only build helpers), it saves gated
+# linear_fc1s' per-row quantizer state in Megatron's SwiGLU layout, as a later release will.
+_SWIGLU_LAYOUT_SITECUSTOMIZE = """
+import importlib.abc
+import importlib.util
+import sys
+
+PLUGIN = "modelopt.torch.quantization.plugins.megatron"
+
+
+class SwigluLayout(importlib.abc.MetaPathFinder):
+    def find_spec(self, name, path, target=None):
+        if name != PLUGIN:
+            return None
+        sys.meta_path.remove(self)
+        spec = importlib.util.find_spec(name)
+        exec_module = spec.loader.exec_module
+
+        def exec_and_patch(module):
+            exec_module(module)
+            module._SAVE_SWIGLU_ROWS = True
+
+        spec.loader.exec_module = exec_and_patch
+        return spec
+
+
+sys.meta_path.insert(0, SwigluLayout())
+"""
+
+
+@pytest.mark.timeout(1200)
+def test_qad_resumes_a_checkpoint_in_the_other_per_row_layout(tmp_path: Path, num_gpus):
+    """A QAD run saved with per-row state in Megatron's SwiGLU layout resumes, as uninterrupted.
+
+    Megatron-Bridge's resume skips ModelOpt's restore for the student distill.py has already
+    quantized, so distill.py reads the resume checkpoint's layout first.
+    """
+    # INT4 blockwise weight quantization keeps per-row amax; its 128-value blocks need 128 multiples.
+    hf_model_path = create_tiny_qwen3_dir(
+        tmp_path, with_tokenizer=True, hidden_size=128, intermediate_size=256
+    )
+    calib_path = tmp_path / "calibration.jsonl"
+    calib_path.write_text(
+        "\n".join(
+            json.dumps({"text": f"Sample {i}: " + "The quick brown fox. " * 8}) for i in range(8)
+        ),
+        encoding="utf-8",
+    )
+    # Quantized and trained with the SwiGLU layout, as by a later ModelOpt.
+    site = tmp_path / "swiglu_layout_site"
+    site.mkdir()
+    (site / "sitecustomize.py").write_text(_SWIGLU_LAYOUT_SITECUSTOMIZE)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(site), env.get("PYTHONPATH")]))
+    quantized_megatron_path = tmp_path / "quantized_megatron"
+    quantize_cmd = extend_cmd_parts(
+        ["torchrun", f"--nproc_per_node={num_gpus}", "quantize.py", "--skip_generate"],
+        hf_model_name_or_path=hf_model_path,
+        recipe="general/ptq/int4_blockwise_weight_only",
+        tp_size=num_gpus,
+        pp_size=1,
+        calib_dataset_name=str(calib_path),
+        calib_num_samples=8,
+        calib_batch_size=2,
+        seq_length=16,
+        export_megatron_path=quantized_megatron_path,
+    )
+    run_example_command(quantize_cmd, example_path="megatron_bridge", setup_free_port=True, env=env)
+
+    train_iters = 3
+
+    def distill(output_dir: Path, exit_interval: int, env: dict[str, str] | None = None) -> Path:
+        cmd = extend_cmd_parts(
+            ["torchrun", f"--nproc_per_node={num_gpus}", "distill.py", "--use_mock_data"],
+            student_hf_path=hf_model_path,
+            student_megatron_path=quantized_megatron_path,
+            teacher_hf_path=hf_model_path,
+            output_dir=output_dir,
+            tp_size=num_gpus,
+            pp_size=1,
+            seq_length=16,
+            mbs=1,
+            gbs=4,
+            logit_kl_top_k=8,
+            train_iters=train_iters,
+            lr_warmup_iters=2,
+            eval_interval=train_iters,
+            eval_iters=1,
+            save_interval=1,
+            log_interval=1,
+            exit_interval=exit_interval,
+            exit_duration_in_mins=10,
+        )
+        run_example_command(cmd, example_path="megatron_bridge", setup_free_port=True, env=env)
+        return output_dir / "checkpoints"
+
+    # Interrupted after iteration 2, then resumed saving as before.
+    resumed = distill(tmp_path / "qad_resumed", exit_interval=2, env=env)
+    swiglu = _load_checkpoint_tensors(resumed / "iter_0000002")
+    assert any(k.endswith("mlp.linear_fc1.weight_quantizer._amax_w") for k in swiglu)
+    distill(tmp_path / "qad_resumed", exit_interval=train_iters)
+    uninterrupted = distill(tmp_path / "qad_uninterrupted", exit_interval=train_iters)
+
+    states = [
+        _load_checkpoint_tensors(path / f"iter_{train_iters:07d}", include_optimizer=True)
+        for path in (resumed, uninterrupted)
+    ]
+    assert any(k.endswith("mlp.linear_fc1.weight_quantizer._amax") for k in states[0])
+    assert states[0].keys() == states[1].keys()
+    for name, value in states[0].items():
+        torch.testing.assert_close(value, states[1][name], rtol=0, atol=0, msg=name)

@@ -211,24 +211,37 @@ def _load_extra_state_from_sharded_checkpoint(
         [model], checkpoint_name, prefix, shards
     )
 
-    def set_extra_state():
-        model.load_state_dict(extra_state_dict_no_prefix, strict=False)
+    deferred = []
 
-        # PyTorch load_state_dict calls set_extra_state only when the CLASS overrides it; modelopt registers it at
-        # instance level, so bare output_layer/ColumnParallelLinear is skipped -> saved static amax not applied.
-        # Invoke it explicitly here (idempotent via allow_post_restore).
-        for name, module in model.named_modules():
-            key = f"{name}._extra_state" if name else "_extra_state"
-            if key in extra_state_dict_no_prefix and hasattr(
-                module, "modelopt_set_extra_state_callbacks"
-            ):
-                module.set_extra_state(extra_state_dict_no_prefix[key])
+    def load_locally():
+        global _deferred_layouts
+        _deferred_layouts = deferred
+        try:
+            model.load_state_dict(extra_state_dict_no_prefix, strict=False)
+
+            # PyTorch load_state_dict calls set_extra_state only when the CLASS overrides it; modelopt registers it at
+            # instance level, so bare output_layer/ColumnParallelLinear is skipped -> saved static amax not applied.
+            # Invoke it explicitly here (idempotent via allow_post_restore).
+            for name, module in model.named_modules():
+                key = f"{name}._extra_state" if name else "_extra_state"
+                if key in extra_state_dict_no_prefix and hasattr(
+                    module, "modelopt_set_extra_state_callbacks"
+                ):
+                    module.set_extra_state(extra_state_dict_no_prefix[key])
+        finally:
+            _deferred_layouts = None
         for module in model.modules():
             post_load_extra_state = getattr(module, "modelopt_post_load_extra_state", None)
             if callable(post_load_extra_state):
                 post_load_extra_state()
+        for apply_layout, _, _ in deferred:
+            if isinstance(apply_layout, Exception):
+                raise apply_layout
+        _check_saved_tensors(
+            model, shards[0], checkpoint_name, layouts={id(m): lay for _, m, lay in deferred}
+        )
 
-        def read(name, module):
+        def pin_layout(name, module):
             key = f"{name}._extra_state"
             states = [
                 extra_state_dict_no_prefix.get(f"{key}{i or ''}")
@@ -240,30 +253,43 @@ def _load_extra_state_from_sharded_checkpoint(
                 return None
             return getattr(module, "_legacy_ggml_pin_layout", False)
 
-        # The layout each module read, for _peers_agree: also one whose state this rank lacks.
+        # What each module rebuilt from its saved metadata (its buffers, and how each per-row one is
+        # shaped and sharded) and the layouts it read (per-row state's, GGML pins'), for
+        # _peers_agree; also a module whose state this rank lacks, so its peers that read one
+        # disagree.
+        layouts = {id(module): layout for _, module, layout in deferred}
         return {
-            _checkpoint_object(shard): read(name, module)
+            _checkpoint_object(shard): (
+                sorted(n for n, _ in module.named_buffers() if "_quantizer." in n),
+                _geometry(module),
+                _comparable(layouts.get(id(module))),
+                pin_layout(name, module)
+                if hasattr(module, "modelopt_set_extra_state_callbacks")
+                else None,
+            )
             for name, module in model.named_modules()
-            if hasattr(module, "modelopt_set_extra_state_callbacks")
-            and (shard := shards[0].get(f"{name}._extra_state")) is not None
+            if (shard := shards[0].get(f"{name}._extra_state")) is not None
         }
 
     # Tells the modules whose sharded plan differs (grouped experts' _extra_state<i>) it's this pass.
     modules = [m for m in model.modules() if hasattr(m, "modelopt_set_extra_state_callbacks")]
     for module in modules:
         module._modelopt_sharded_extra_state_restore = True
-    # A module may reject its state (e.g. at another TP size), or its peers read its layout
-    # differently: every rank then raises, so none enters the weight load alone (e.g. a pipeline
-    # stage without that module), and forgets the layouts its modules read before that, so no
-    # rank's next save plans differently.
+    # As in _read_checkpoint_layout: every rank decodes and rebuilds its modules' state first, so a
+    # failure on any rank (e.g. undecodable state, a buffer without its shape or metadata, a module
+    # rejecting its state at another TP size) or peers that read a module's layout differently make
+    # every rank raise, so none enters the weight load alone, and no module notes a deferred layout.
+    # Layouts noted before that (GGML pins') are forgotten, so no rank's next save plans differently.
     try:
-        dist.all_reduce("ModelOpt's per-module state", set_extra_state, combine=_peers_agree)
+        dist.all_reduce("ModelOpt's per-module state", load_locally, combine=_peers_agree)
     except BaseException:
         _forget_checkpoint_layout(model)
         raise
     finally:
         for module in modules:
             module._modelopt_sharded_extra_state_restore = False
+    for apply_layout, _, _ in deferred:
+        apply_layout()
 
 
 def _checkpoint_object(shard) -> str:
@@ -275,11 +301,57 @@ def _checkpoint_object(shard) -> str:
     return f"{shard.key}@{tuple(getattr(shard, 'global_offset', ()))}"
 
 
+def _check_saved_tensors(
+    model, model_shards, checkpoint_name, rename=lambda name: name, layouts=None
+):
+    """Raise if the checkpoint saves a tensor under one of ``model``'s modules its load won't request.
+
+    E.g. per-row state whose metadata its saved state lacks, or that a failed restore left out, or
+    saved under other keys than the layout the module read (``layouts``, by module id) selects: a
+    non-strict weight load would skip it. Checked whether or not the module reads a layout.
+    """
+    saved = list(dist_checkpointing.load_tensors_metadata(str(checkpoint_name)))
+    layouts = layouts or {}
+    for name, module in model.named_modules():
+        name = rename(name)
+        shard = model_shards.get(f"{name}._extra_state" if name else "_extra_state")
+        check = getattr(module, "modelopt_check_saved_tensors", None)
+        if shard is not None and callable(check):
+            start = shard.key[: -len("_extra_state")]
+            check({k[len(start) :] for k in saved if k.startswith(start)}, layouts.get(id(module)))
+
+
+def _geometry(module, state=None):
+    """How ``module`` shapes and shards its per-row state (and ``state`` saved it), for _peers_agree."""
+    geometry = getattr(module, "modelopt_row_state_geometry", None)
+    return geometry(state) if callable(geometry) else None
+
+
+def _comparable(layout):
+    """A module's checkpoint layout (see ``_defer_layout``), comparable across ranks."""
+    if not isinstance(layout, tuple):
+        return layout
+    return tuple(tuple(sorted(x.items())) if isinstance(x, dict) else x for x in layout)
+
+
+_deferred_layouts: list | None = None
+
+
+def _defer_layout(apply_layout, module=None, layout=None) -> bool:
+    """Hand ``module``'s ``layout`` (or the error reading it) to the restore in progress, if any."""
+    if _deferred_layouts is None:
+        return False
+    _deferred_layouts.append((apply_layout, module, layout))
+    return True
+
+
 def _peers_agree(results: list[dict[str, Any]]) -> None:
     """Raise unless every rank holding a module (its TP and DP peers) read its state alike.
 
-    A layout one rank reads differently (or skips) plans that module's keys differently, so its
-    ranks would load (and save) the same tensors differently.
+    That is, rebuilt the same buffers and read the same layout (or skipped it alike): a buffer whose
+    metadata one rank's saved state lacks is not rebuilt there, and a layout one rank reads
+    differently plans that module's keys differently, so its ranks would load (and save) the same
+    tensors differently.
     """
     seen: dict[str, Any] = {}
     for by_module in results:
@@ -342,6 +414,7 @@ def _read_checkpoint_layout(
         planned = set()
         layouts: dict[str, Any] = {}
         for model, extra_state_dict, model_shards in zip(models, extra_state_dicts, shards):
+            read: dict[int, Any] = {}  # the per-row state's layout each module reads, by id
             for name, module in model.named_modules():
                 name = _checkpoint_name(name)
                 key = f"{name}._extra_state" if name else "_extra_state"
@@ -390,9 +463,16 @@ def _read_checkpoint_layout(
                 layout = read_layout(state, check_only=True, **kwargs)
                 # Only a module that read its state counts as a destination for its saved pins.
                 planned.add(checkpoint_key)
-                layouts[_checkpoint_object(model_shards[key])] = layout
+                pins, rows = layout
+                read[id(module)] = rows
+                layouts[_checkpoint_object(model_shards[key])] = (
+                    pins,
+                    _comparable(rows),
+                    _geometry(module, state),
+                )
                 # Applying notes the layout the check decided: nothing is decoded again.
                 readers.append(partial(module.modelopt_apply_checkpoint_layout, layout))
+            _check_saved_tensors(model, model_shards, checkpoint_name, _checkpoint_name, read)
         # A module the weight load plans but whose extra state it doesn't (e.g. an output head
         # whose quantizers are all disabled) has no quantizer for its saved pins either.
         if unplanned := pinned - planned:

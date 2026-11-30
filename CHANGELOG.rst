@@ -71,6 +71,7 @@ Changelog
 *Megatron Framework (M-LM / M-Bridge)*
 
 - Preserve model-specific hybrid stacks when selecting MoE expert layouts in Megatron-Bridge, and reject grouped GEMM when a custom factory returns sequential experts. Custom built stack ``ModuleSpec`` values are now rejected; assign a named factory function instead.
+- ModelOpt now restores a gated (SwiGLU) MLP's per-row ``linear_fc1`` weight quantizer state (e.g. FP8 per-channel, INT4 AWQ) on the correct rows when Megatron tensor parallelism changes, and reads both checkpoint layouts. Saves keep the existing layout unless a previously read checkpoint layout is still active (``forget_megatron_checkpoint_layout`` clears it).
 
 *Misc*
 

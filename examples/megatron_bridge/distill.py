@@ -24,6 +24,7 @@ import argparse
 import contextlib
 import inspect
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -33,6 +34,7 @@ from megatron.bridge.models.distillation_provider import convert_to_distillation
 from megatron.bridge.recipes.utils.optimizer_utils import (
     distributed_fused_adam_with_cosine_annealing,
 )
+from megatron.bridge.training import checkpointing as bridge_checkpointing
 from megatron.bridge.training import gpt_step
 from megatron.bridge.training.callbacks import Callback
 from megatron.bridge.training.config import (
@@ -50,6 +52,7 @@ from megatron.bridge.training.config import (
 from megatron.bridge.training.distill import distill
 from megatron.bridge.training.post_training.checkpointing import has_modelopt_state
 from megatron.bridge.training.post_training.distillation import ModelOptDistillConfig
+from megatron.bridge.training.utils.checkpoint_utils import checkpoint_exists
 from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
 from trainable_params import configure_trainable_parameters
 
@@ -87,6 +90,7 @@ from modelopt.torch.opt.conversion import ModeloptStateManager
 from modelopt.torch.utils import print_args, print_rank_0, warn_rank_0
 from modelopt.torch.utils.mlflow import Tool, masked_args
 from modelopt.torch.utils.plugins.mbridge import (
+    forget_megatron_checkpoint_layout,
     is_vlm_config,
     load_modelopt_megatron_checkpoint,
     read_megatron_checkpoint_layout,
@@ -677,6 +681,41 @@ class FakeQuantWeightCache(Callback):
         self._scope.close()
 
 
+def _forget_layout_after_resume(
+    student: torch.nn.Module, distilled: torch.nn.Module
+) -> Callable[[], None]:
+    """Forget ``student``'s checkpoint layout on every rank once Megatron-Bridge's resume loads it.
+
+    ``distilled`` is the module the resume loads: ``student`` itself, or a VLM's language model.
+    Returns a function that puts Megatron-Bridge's loader back if that resume never called it.
+    """
+    load = bridge_checkpointing.load_checkpoint
+
+    def resumes_the_student(m: torch.nn.Module) -> bool:
+        modules = set(m.modules())
+        return student in modules or distilled in modules or m in set(distilled.modules())
+
+    def load_then_forget(*args, **kwargs):
+        model = kwargs["model"] if "model" in kwargs else args[1]
+        chunks = unwrap_model(model)
+        if not any(resumes_the_student(m) for m in chunks):
+            return load(*args, **kwargs)
+        bridge_checkpointing.load_checkpoint = load
+        try:
+            return load(*args, **kwargs)
+        finally:
+            # The student, its language model and what the resume loaded, however they nest.
+            forget_megatron_checkpoint_layout([student, distilled, *chunks])
+
+    bridge_checkpointing.load_checkpoint = load_then_forget
+
+    def unwrap():
+        if bridge_checkpointing.load_checkpoint is load_then_forget:
+            bridge_checkpointing.load_checkpoint = load
+
+    return unwrap
+
+
 def main(args: argparse.Namespace, owns_the_run: bool = True):
     """Build the student and teacher providers, then run Megatron-Bridge distillation."""
     # --student_hf_path stays as given. The student is built and exported from the local copy of
@@ -819,6 +858,8 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
 
         distill_provider.register_pre_wrap_hook(_select_trainable_student_hook, prepend=True)
 
+    # Undo what the student's restore hook set up for this run's resume, once distill() returns.
+    unwrap_resume: list[Callable[[], None]] = []
     if args.student_megatron_path:
         # QAD: restore the quantized student weights + ModelOpt state before the KD conversion (a no-op
         # once converted). Prepend so this runs before the provider's KD-conversion pre-wrap hook.
@@ -842,8 +883,13 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
                 ModeloptStateManager.transfer_state_dict(student, student.language_model)
             if student_has_modelopt_state:
                 # Megatron-Bridge's resume from checkpoint_dir, the next load, skips the layout
-                # read for the now quantized student; read it here (e.g. a run from before an upgrade).
+                # read for the now quantized student; read it here (e.g. a run saved at another TP
+                # size, or by a version that saves another layout), and forget it once that resume
+                # has loaded, so this run's checkpoints are saved in the student's own layout.
                 read_megatron_checkpoint_layout([student], checkpoint_dir)
+                if checkpoint_exists(checkpoint_dir):
+                    distilled = student.language_model if is_vlm else student
+                    unwrap_resume.append(_forget_layout_after_resume(student, distilled))
             return model_chunks
 
         distill_provider.register_pre_wrap_hook(_restore_student_hook, prepend=True)
@@ -1024,6 +1070,8 @@ def main(args: argparse.Namespace, owns_the_run: bool = True):
     try:
         distill(config, **distill_kwargs)
     finally:
+        for unwrap in unwrap_resume:
+            unwrap()
         # In a finally: when --exit_interval or --exit_duration_in_mins fires -- which is how
         # a Slurm run usually ends -- Megatron-Bridge calls sys.exit() from inside train(),
         # so nothing after distill() runs. The checkpoint is already saved by then.

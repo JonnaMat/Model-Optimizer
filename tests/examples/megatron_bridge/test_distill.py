@@ -39,7 +39,14 @@ from modelopt.torch.utils.plugins.megatron_preprocess_data import megatron_prepr
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples" / "megatron_bridge"))
 
-from distill import HAS_DIRECT_HF_SFT, _add_document_boundaries, _document_eod_id, _hf_source
+from distill import (
+    HAS_DIRECT_HF_SFT,
+    _add_document_boundaries,
+    _document_eod_id,
+    _forget_layout_after_resume,
+    _hf_source,
+    bridge_checkpointing,
+)
 from export_distilled_megatron_to_hf import _get_checkpoint_export_paths
 
 
@@ -539,3 +546,32 @@ def test_checkpoint_export_paths_for_all_iterations(tmp_path: Path):
         (checkpoint_root / "iter_0000001", hf_export_root / "iter_0000001"),
         (checkpoint_root / "iter_0000002", hf_export_root / "iter_0000002"),
     ]
+
+
+def test_a_vlm_resume_forgets_the_language_models_read_layout(monkeypatch):
+    """A VLM's resume loads only its language model; that load still forgets the read layout."""
+
+    class _Linear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layout = "read from the checkpoint"
+
+        def modelopt_forget_checkpoint_layout(self):
+            self.layout = None
+
+    vlm = torch.nn.Module()
+    vlm.language_model = torch.nn.Sequential(_Linear())
+    loaded = []
+    monkeypatch.setattr(
+        bridge_checkpointing, "load_checkpoint", lambda state, model: loaded.append(model)
+    )
+    original = bridge_checkpointing.load_checkpoint
+
+    unwrap = _forget_layout_after_resume(vlm, vlm.language_model)
+    bridge_checkpointing.load_checkpoint(None, model=[vlm.language_model])
+
+    assert loaded == [[vlm.language_model]]
+    assert vlm.language_model[0].layout is None  # its next save uses the model's own layout
+    assert bridge_checkpointing.load_checkpoint is original
+    unwrap()
+    assert bridge_checkpointing.load_checkpoint is original
