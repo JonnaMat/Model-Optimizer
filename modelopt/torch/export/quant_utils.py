@@ -617,7 +617,11 @@ def _get_quantization_from_quantizers(
             return QUANTIZATION_MXFP4
 
     message = f"Unsupported quantizer with num_bits: {weight_quantizer.num_bits}"
-    if ExportModuleRegistry._find_declared_format(layer) is not None:
+    try:
+        declared = ExportModuleRegistry._find_declared_format(layer)
+    except Exception:  # A handler's predicate that raises must not replace this error.
+        declared = None
+    if declared is not None:
         message += (
             ". Its ExportModuleRegistry handler declares the format to export it in, but only "
             "export_hf_checkpoint and _export_transformers_checkpoint read a declared format; the "
@@ -810,6 +814,10 @@ def process_layer_quant_config(layer_config_dict):
                 "pre_quant_scale": True,
             }
         elif v == "mxfp8":
+            if block_size_value != MXFP8QTensor.BLOCK_SIZE:
+                raise ValueError(
+                    f"MXFP8 requires block size {MXFP8QTensor.BLOCK_SIZE}, got {block_size_value}"
+                )
             layer_config = {
                 "quant_algo": "MXFP8",
                 "group_size": block_size_value,

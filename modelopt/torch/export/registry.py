@@ -112,7 +112,7 @@ class ExportFormat:
         ):
             raise ValueError(f"block_size must be an int >= 0, got {self.block_size!r}")
         # Check the declaration against the config entry that export writes for it, which also
-        # checks the block size of a GGML format. quant_utils imports this module.
+        # checks the block size of a GGML or MXFP8 format. quant_utils imports this module.
         from .quant_utils import process_layer_quant_config
 
         config = process_layer_quant_config(
@@ -214,6 +214,9 @@ class _ExportHandlerRegistryCls:
 
 # Whether an export that reads the formats that ExportModuleRegistry handlers declare is running.
 _READING_DECLARED_FORMATS: ContextVar[bool] = ContextVar("reading_declared_formats", default=False)
+# Whether ExportModuleRegistry is matching a module: format detection that a predicate calls then
+# reads the module's quantizers instead of matching again, so a predicate decides the same each time.
+_MATCHING_HANDLERS: ContextVar[bool] = ContextVar("matching_handlers", default=False)
 
 
 class _ExportModuleRegistryCls(_ExportHandlerRegistryCls):
@@ -240,7 +243,9 @@ class _ExportModuleRegistryCls(_ExportHandlerRegistryCls):
         entry instead of from the module's quantizers, as long as the module's weight quantizer is
         enabled. The entry applies only to the modules it matches first, so register it with
         ``prepend=True``. These exports then run the predicates of the entries during format
-        detection, so a predicate should check what a module is, and not call format detection.
+        detection. Format detection that a predicate calls reads the module's quantizers, which
+        raises ``Unsupported quantizer`` for a backend's own ``num_bits``, so such a predicate must
+        rule out the backend's modules or be matched after the entry that declares their format.
 
         Declare the format for weights that a custom quantization backend (see
         :func:`~modelopt.torch.quantization.nn.modules.tensor_quantizer.register_quant_backend`)
@@ -297,14 +302,16 @@ class _ExportModuleRegistryCls(_ExportHandlerRegistryCls):
         return decorator
 
     @contextlib.contextmanager
-    def reading_declared_formats(self) -> Iterator[None]:
-        """Mark an export that reads the formats that these handlers declare.
+    def reading_declared_formats(self, *, reading: bool = True) -> Iterator[None]:
+        """Mark whether the export running inside reads the formats that these handlers declare.
 
         ``export_hf_checkpoint`` and ``_export_transformers_checkpoint`` run inside it. Outside it,
-        :meth:`declared_format` returns ``None``, so that every other exporter exports a module as
-        it would if no format were declared.
+        or inside it with ``reading=False``, :meth:`declared_format` returns ``None``, so that every
+        other exporter exports a module as it would if no format were declared. ``reading=False``
+        marks a part of such an export that reads none: ``LayerwiseExporter.finalize``, which
+        ``export_hf_checkpoint`` calls to finish a layerwise export.
         """
-        token = _READING_DECLARED_FORMATS.set(True)
+        token = _READING_DECLARED_FORMATS.set(reading)
         try:
             yield
         finally:
@@ -322,12 +329,23 @@ class _ExportModuleRegistryCls(_ExportHandlerRegistryCls):
     def _find_declared_format(self, module: nn.Module) -> ExportFormat | None:
         """Return the format that the handler exporting ``module`` declares, in any export."""
         # Format detection calls this for every quantized layer: match only if a format is declared.
-        if not self._declared:
+        if not self._declared or _MATCHING_HANDLERS.get():
             return None
         handler = self.match(module)
         if handler is None:
             return None
         return self._declared.get((handler.__module__, handler.__qualname__))
+
+    def match(self, module: nn.Module) -> ExportHandler | None:
+        """Return the first registered handler matching ``module``, or ``None``.
+
+        Format detection that a predicate calls reads the module's quantizers.
+        """
+        token = _MATCHING_HANDLERS.set(True)
+        try:
+            return super().match(module)
+        finally:
+            _MATCHING_HANDLERS.reset(token)
 
 
 # Matches an MoE block's ``.experts`` container; the handler receives the enclosing block.

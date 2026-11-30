@@ -39,11 +39,14 @@ from modelopt.torch.export import (
     export_hf_checkpoint,
     export_hf_vllm_fq_checkpoint,
 )
+from modelopt.torch.export.hf_export_handlers import _export_quant_linear
+from modelopt.torch.export.layerwise_export import LAYERWISE_EXPORTER_ATTR
 from modelopt.torch.export.quant_format import (
     QUANTIZATION_FP8,
     QUANTIZATION_FP8_PB_WO,
     QUANTIZATION_INT4_AWQ,
     QUANTIZATION_INT8_WO,
+    QUANTIZATION_MXFP8,
     QUANTIZATION_NONE,
     QUANTIZATION_NVFP4,
     QUANTIZATION_Q8_0,
@@ -109,7 +112,7 @@ def _quantize(
     model: nn.Module,
     quantizer_name: str = "*mlp*weight_quantizer",
     extra_cfg: tuple = (),
-    algorithm: str | None = None,
+    algorithm: str | dict | None = None,
     cfg: dict | None = None,
 ) -> nn.Module:
     """Quantize the weights that ``quantizer_name`` matches, with the toy backend by default."""
@@ -383,6 +386,117 @@ def test_only_the_hf_exports_read_the_declared_format(toy_backend):
     assert ExportModuleRegistry.declared_format(down_proj) is None
 
 
+@pytest.mark.parametrize("caller", ["export_hf_checkpoint", "an_export_that_reads"])
+def test_finishing_a_layerwise_export_reads_no_declared_format(caller, tmp_path):
+    model = get_tiny_llama()
+    seen = []
+
+    # Matches the unquantized lm_head, which finalize hands to its handler with the tail.
+    @ExportModuleRegistry.register(
+        predicate=lambda module: module is model.lm_head,
+        prepend=True,
+        export_format=ExportFormat(quantization_format=QUANTIZATION_FP8),
+    )
+    def _export_lm_head(name, module, ctx):
+        seen.append(ExportModuleRegistry.declared_format(module))
+
+    fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
+    layerwise = {"method": "max", "layerwise": {"enable": True, "export_dir": str(tmp_path)}}
+    _quantize(model, cfg=fp8, algorithm=layerwise)
+    if caller == "export_hf_checkpoint":
+        export_hf_checkpoint(model, export_dir=tmp_path)
+    else:
+        with ExportModuleRegistry.reading_declared_formats():
+            getattr(model, LAYERWISE_EXPORTER_ATTR).finalize()
+            assert ExportModuleRegistry.declared_format(model.lm_head) is not None
+    # Calibration read no declared format, and neither does finalize.
+    assert seen == [None]
+
+
+def _detects_fp8(module: nn.Module) -> bool:
+    """A predicate that calls format detection, for a handler that declares no format."""
+    return isinstance(module, nn.Linear) and get_quantization_format(module) == QUANTIZATION_FP8
+
+
+def _register_fp8_linear_handler() -> list:
+    """Export the FP8 linears with a handler whose predicate calls format detection."""
+    exported = []
+
+    @ExportModuleRegistry.register(predicate=_detects_fp8, prepend=True)
+    def _export_fp8_linear(name, module, ctx):
+        exported.append(name)
+        _export_quant_linear(name, module, ctx)
+
+    return exported
+
+
+def test_a_predicate_can_detect_the_format_beside_a_declared_one(toy_backend, tmp_path):
+    fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
+    model = _quantize(
+        get_tiny_llama(),
+        "*q_proj*weight_quantizer",
+        extra_cfg=({"quantizer_name": "*mlp*weight_quantizer", "cfg": fp8},),
+        algorithm="max",
+    )
+    exported = _register_fp8_linear_handler()
+    packed = _register_toy_packer(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+    export_hf_checkpoint(model, export_dir=tmp_path)
+
+    assert sorted(exported) == sorted(MLP_LINEARS)
+    assert sorted(packed) == [f"model.layers.{i}.self_attn.q_proj" for i in range(2)]
+    state_dict = load_file(tmp_path / "model.safetensors")
+    assert state_dict["model.layers.0.mlp.down_proj.weight"].dtype == torch.float8_e4m3fn
+
+
+def test_a_declared_format_leaves_a_detecting_predicate_working(toy_backend, tmp_path):
+    # No module is the backend's: a package that declares a format is merely imported.
+    fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
+    model = _quantize(get_tiny_llama(), cfg=fp8, algorithm="max")
+    packed = _register_toy_packer(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+    exported = _register_fp8_linear_handler()  # matched before the declaring entry
+    export_hf_checkpoint(model, export_dir=tmp_path)
+
+    assert sorted(exported) == sorted(MLP_LINEARS)
+    assert not packed
+    config = json.loads((tmp_path / "hf_quant_config.json").read_text())
+    assert config["quantization"]["quant_algo"] == "FP8"
+
+
+def test_a_predicate_detects_the_same_format_in_detection_and_dispatch():
+    fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
+    model = _quantize(get_tiny_llama(), "*lm_head*weight_quantizer", cfg=fp8, algorithm="max")
+    _declare(lambda module: module is model.lm_head, QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+    seen = []
+
+    def _detects(module: nn.Module) -> bool:
+        if module is model.lm_head:
+            seen.append(get_quantization_format(module))
+        return False
+
+    ExportModuleRegistry.register(predicate=_detects, prepend=True)(lambda name, module, ctx: None)
+    with ExportModuleRegistry.reading_declared_formats():
+        assert get_quantization_format(model.lm_head) == QUANTIZATION_W4A16_NVFP4
+        ExportModuleRegistry.match(model.lm_head)  # as the export picks the lm_head's handler
+    # Both times, the predicate gets the format of the lm_head's quantizers.
+    assert seen == [QUANTIZATION_FP8, QUANTIZATION_FP8]
+
+
+def _fails(module: nn.Module) -> bool:
+    raise RuntimeError("the predicate failed")
+
+
+def test_a_predicate_leaves_the_unsupported_quantizer_error(toy_backend, tmp_path):
+    model = _quantize(get_tiny_llama())
+    ExportModuleRegistry.register(predicate=_fails, prepend=True)(lambda name, module, ctx: None)
+    # A declared format, so that the error looks up the handler of the unsupported module.
+    _declare(lambda module: False, QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+
+    with pytest.raises(
+        NotImplementedError, match=rf"^Unsupported quantizer with num_bits: {BACKEND}$"
+    ):
+        EXPORTERS["export_hf_vllm_fq_checkpoint"](model, tmp_path)
+
+
 def test_the_declared_format_must_be_an_export_format():
     entries = list(ExportModuleRegistry._entries)
     with pytest.raises(TypeError, match="export_format must be an ExportFormat"):
@@ -416,6 +530,7 @@ def test_the_declared_format_must_be_an_export_format():
         ({"quantization_format": QUANTIZATION_W4A16_NVFP4}, "block_size must be > 0"),
         ({"quantization_format": QUANTIZATION_FP8, "block_size": 128}, "block_size must be 0"),
         ({"quantization_format": QUANTIZATION_Q8_0, "block_size": 16}, "requires block size 32"),
+        ({"quantization_format": QUANTIZATION_MXFP8, "block_size": 16}, "requires block size 32"),
     ],
 )
 def test_an_export_format_refuses_invalid_fields(fields, error):
@@ -468,6 +583,8 @@ def test_the_other_exporters_ignore_a_declared_format(toy_backend, exporter, tmp
 
 def _offload(*modules: nn.Module) -> None:
     """Offload ``modules`` to the CPU with accelerate, so that export_hf_checkpoint streams."""
+    # accelerate is optional: imported here, so that only the offload tests, which skip without
+    # it, need it.
     from accelerate import cpu_offload
 
     for module in modules:
@@ -497,16 +614,23 @@ def test_offloaded_export_packs_each_declared_module_once(toy_backend, offload_l
             assert exported.dtype == tensor.dtype and torch.equal(exported.float(), tensor.float())
 
 
-def test_offloaded_export_packs_a_resident_lm_head(tmp_path):
+@pytest.mark.parametrize("tied", [False, True])
+def test_offloaded_export_of_a_resident_lm_head(tied, tmp_path):
     pytest.importorskip("accelerate")
     fp8 = _quantizer_cfg(mtq.FP8_DEFAULT_CFG, "*weight_quantizer")
-    model = _quantize(get_tiny_llama(), "*lm_head*weight_quantizer", cfg=fp8, algorithm="max")
+    model = get_tiny_llama(tie_word_embeddings=tied)
+    model = _quantize(model, "*lm_head*weight_quantizer", cfg=fp8, algorithm="max")
     _offload(model.model.layers[0])
     export_hf_checkpoint(model, export_dir=tmp_path)
 
     state_dict = _load_shards(tmp_path)
-    assert state_dict["lm_head.weight"].dtype == torch.float8_e4m3fn
-    assert "lm_head.weight_scale" in state_dict
+    if tied:
+        # Its weight is the embedding's, which is written unquantized, so it has no scales either.
+        assert not [key for key in state_dict if key.startswith("lm_head.")]
+        assert state_dict["model.embed_tokens.weight"].dtype == torch.bfloat16
+    else:
+        assert state_dict["lm_head.weight"].dtype == torch.float8_e4m3fn
+        assert "lm_head.weight_scale" in state_dict
 
 
 def test_the_fused_experts_packing_refuses_a_declared_expert(tmp_path):

@@ -483,11 +483,11 @@ def _export_transformers_checkpoint_streaming(
                 seen_keys.add(full_key)
                 _stream_tensor(full_key, tensor)
 
-    # The modules that neither loop packed because their weights are resident, such as an lm_head
-    # kept on the GPU beside an offloaded decoder layer: pack them here, as the resident export
-    # does, so that the tensors streamed below are the ones that the quant config describes.
+    # Pack the resident modules that neither loop reached (e.g. an lm_head on the GPU), as the
+    # resident export does. Skip tied aliases: their weight is dropped by name, so packing would
+    # write only their scales.
     for name, module in model.named_modules():
-        if id(module) not in packed_ids:
+        if id(module) not in packed_ids and f"{name}.weight" not in raw_tied_keys:
             _dispatch_export_handler(name, module, ctx)
 
     # GPU-resident parameters and persistent buffers (not covered by the above loops).
