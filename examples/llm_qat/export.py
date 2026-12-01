@@ -83,7 +83,7 @@ def main(args):
         base_model_dir = export_dir
 
     try:
-        # Weights of a custom quantization backend take the format it registered (ExportFormatRegistry).
+        # A custom backend's weights take the format it registered in ExportFormatRegistry.
         with ExportFormatRegistry.use_formats():
             post_state_dict, hf_quant_config = _export_transformers_checkpoint(
                 model, is_modelopt_qlora=is_qlora

@@ -259,20 +259,19 @@ class _ExportFormatRegistryCls:
         included, are not all enabled with the same format, which its one entry of the quantization
         config describes, and a sharded (FSDP2) model. The handler writes the packed weight and
         every scale of the format, the input scale included; export itself writes the input
-        quantizer's ``pre_quant_scale``. The handler receives each module after the usual
-        export preprocessing, which can change it: it can
-        merge the ``amax`` of layers that share an input, such as q/k/v and an MoE expert's gate and
-        up projections, and fold a pre-quant scale (AWQ) into the preceding layernorm or linear,
-        which rescales weights and recalibrates their ``amax``. Under
-        :attr:`ExportContext.keep_fused_experts`, the distributed export that packs a still-sharded
-        model, the handler must pack as the built-in handlers do, FSDP2-owned weights inside their
-        unit's weight-update window and fused experts kept fused, or raise.
+        quantizer's ``pre_quant_scale``. The handler receives each module after the usual export
+        preprocessing, which can change it: it can merge the ``amax`` of layers that share an input,
+        such as q/k/v and an MoE expert's gate and up projections, and fold a pre-quant scale (AWQ)
+        into the preceding layernorm or linear, which rescales weights and recalibrates their
+        ``amax``. When export dispatches the module, it refuses it again if the handler that then
+        matches is none or one of ModelOpt's own.
 
         Only the exports inside :meth:`use_formats` use these formats: ``export_hf_checkpoint`` of a
-        model held in memory by one process, and ``examples/llm_qat/export.py``. The others, such
-        as the offloaded, sharded and layerwise ``export_hf_checkpoint``,
-        ``export_hf_vllm_fq_checkpoint`` and the Megatron export, ignore them, so that they raise
-        ``Unsupported quantizer`` for these weights.
+        model held in memory by one process, and ``examples/llm_qat/export.py``.
+        ``export_hf_checkpoint`` refuses these weights in its layerwise, diffusers, sharded and
+        offloaded exports, and the other exporters, such as ``export_hf_vllm_fq_checkpoint`` and
+        the Megatron export, ignore the formats, so that they raise ``Unsupported quantizer`` for
+        these weights; running them inside :meth:`use_formats` is not supported.
 
         Usage::
 
@@ -303,6 +302,10 @@ class _ExportFormatRegistryCls:
     def __contains__(self, backend: object) -> bool:
         """Whether ``backend`` has a format."""
         return backend in self._formats
+
+    def __len__(self) -> int:
+        """The number of backends with a format."""
+        return len(self._formats)
 
     @contextlib.contextmanager
     def use_formats(self) -> Iterator[None]:

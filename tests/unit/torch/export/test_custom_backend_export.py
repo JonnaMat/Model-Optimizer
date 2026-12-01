@@ -56,7 +56,12 @@ from modelopt.torch.export.quant_utils import get_quant_config, get_quantization
 from modelopt.torch.export.registry import ExportFormat, ExportFormatRegistry, ExportModuleRegistry
 from modelopt.torch.export.unified_export_hf import _export_transformers_checkpoint
 from modelopt.torch.export.unified_export_megatron import GPTModelExporter
-from modelopt.torch.quantization.nn import register_quant_backend, unregister_quant_backend
+from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.nn import (
+    TensorQuantizer,
+    register_quant_backend,
+    unregister_quant_backend,
+)
 from modelopt.torch.quantization.qtensor import NVFP4QTensor
 
 BACKEND = "toy_backend"
@@ -387,6 +392,43 @@ def test_the_export_refuses_before_it_packs_anything(toy_backend, tmp_path):
     assert not packed
 
 
+def test_the_export_checks_the_handler_that_runs(toy_backend, tmp_path):
+    model = _quantize(get_tiny_llama())
+    _register_format(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+    checked = set()
+
+    # Matches a module only the first time, as export preprocessing (an AWQ fold) can change the
+    # quantizers that a predicate checks between the check before packing and the dispatch.
+    def _matches_once(module: nn.Module) -> bool:
+        first = _has_toy_weights(module) and id(module) not in checked
+        checked.add(id(module))
+        return first
+
+    ExportModuleRegistry.register(predicate=_matches_once, prepend=True)(
+        lambda name, module, ctx: None
+    )
+
+    with pytest.raises(NotImplementedError, match="built-in export cannot pack"):
+        export_hf_checkpoint(model, export_dir=tmp_path)
+
+
+class _OwnQuantLinear(nn.Linear):
+    """A linear with a weight quantizer of its own, not one of ModelOpt's quantized modules."""
+
+
+def test_a_weight_with_a_format_outside_modelopt_modules_needs_a_handler(toy_backend, tmp_path):
+    model = _quantize(get_tiny_llama(), "*q_proj*weight_quantizer", cfg=FP8_CFG, algorithm="max")
+    mlp = model.model.layers[0].mlp
+    linear = _OwnQuantLinear(mlp.down_proj.in_features, mlp.down_proj.out_features, bias=False)
+    linear.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(**TOY_CFG))
+    mlp.down_proj = linear.to(mlp.up_proj.weight.dtype)
+    _register_format(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+
+    # get_quant_config describes its weight, so the export must not leave it unpacked.
+    with pytest.raises(NotImplementedError, match=r"cannot pack model\.layers\.0\.mlp\.down_proj"):
+        export_hf_checkpoint(model, export_dir=tmp_path)
+
+
 @pytest.mark.parametrize(
     "layout", ["two_formats", "built_in_sibling", "disabled_sibling", "first_expert_disabled"]
 )
@@ -532,6 +574,46 @@ def test_an_export_format_refuses_invalid_fields(fields, error):
         ExportFormat(**fields)
 
 
+def _offload(model: nn.Module, monkeypatch) -> None:
+    """Offload a layer, so that export_hf_checkpoint streams the export."""
+    # accelerate is optional: imported here, so that only this case, which skips without it,
+    # needs it.
+    pytest.importorskip("accelerate")
+    from accelerate import cpu_offload
+
+    cpu_offload(model.model.layers[0], execution_device="cpu")
+
+
+def _shard(model: nn.Module, monkeypatch) -> None:
+    """As for an FSDP2-sharded model, without launching one."""
+    monkeypatch.setattr(unified_export_hf, "_hf_shard_flags", lambda model: (True, False))
+
+
+def _calibrate_layerwise(model: nn.Module, monkeypatch) -> None:
+    """As after layerwise calibration, which leaves its exporter on the model."""
+    setattr(model, LAYERWISE_EXPORTER_ATTR, object())
+
+
+@pytest.mark.parametrize(
+    ("export", "prepare"),
+    [("offloaded", _offload), ("sharded", _shard), ("layerwise", _calibrate_layerwise)],
+)
+def test_export_hf_checkpoint_refuses_registered_formats_where_it_does_not_write_them(
+    toy_backend, export, prepare, monkeypatch, tmp_path
+):
+    model = _quantize(get_tiny_llama())
+    packed = _register_toy_packer(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+    prepare(model, monkeypatch)
+
+    # Inside use_formats() too: only the export of a model held in memory writes them.
+    with (
+        ExportFormatRegistry.use_formats(),
+        pytest.raises(NotImplementedError, match=rf"not in a {export} export"),
+    ):
+        export_hf_checkpoint(model, export_dir=tmp_path)
+    assert not packed
+
+
 def _megatron_packing(model: nn.Module, tmp_path) -> None:
     """Pack a layer as the Megatron export does, with the parts of the exporter that it calls."""
     exporter = SimpleNamespace(
@@ -546,20 +628,8 @@ def _megatron_packing(model: nn.Module, tmp_path) -> None:
     )
 
 
-def _offloaded_export(model: nn.Module, export_dir) -> None:
-    """export_hf_checkpoint of a model with an offloaded layer, which streams the export."""
-    # accelerate is optional: imported here, so that only this case, which skips without it,
-    # needs it.
-    pytest.importorskip("accelerate")
-    from accelerate import cpu_offload
-
-    cpu_offload(model.model.layers[0], execution_device="cpu")
-    export_hf_checkpoint(model, export_dir=export_dir)
-
-
 # Exports that do not use the formats.
 OTHER_EXPORTERS = {
-    "offloaded_export_hf_checkpoint": _offloaded_export,
     # As the speculative-decoding draft exports call it.
     "_export_transformers_checkpoint": lambda model, export_dir: _export_transformers_checkpoint(
         model
