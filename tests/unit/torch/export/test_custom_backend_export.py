@@ -38,6 +38,7 @@ from modelopt.torch.export import (
     capture_quantized_weight_export_state,
     export_hf_checkpoint,
     export_hf_vllm_fq_checkpoint,
+    unified_export_hf,
 )
 from modelopt.torch.export.layerwise_export import LAYERWISE_EXPORTER_ATTR
 from modelopt.torch.export.quant_format import (
@@ -184,7 +185,8 @@ def test_exports_in_the_registered_format_with_its_handler(
     block_size, quant_algo, group_size = FORMATS[quantization_format]
     packed = _register_toy_packer(quantization_format, block_size)
     # As examples/llm_qat/export.py calls it; export_hf_checkpoint is in the tests below.
-    state_dict, hf_quant_config = _export_transformers_checkpoint(_quantize(get_tiny_llama()))
+    with ExportFormatRegistry.use_formats():
+        state_dict, hf_quant_config = _export_transformers_checkpoint(_quantize(get_tiny_llama()))
 
     assert sorted(packed) == sorted(MLP_LINEARS)
     for name, tensors in packed.items():
@@ -337,16 +339,6 @@ def test_a_format_function_must_return_an_export_format(toy_backend):
         get_quantization_format(model.model.layers[0].mlp.down_proj)
 
 
-def _offload(*modules: nn.Module) -> None:
-    """Offload ``modules`` to the CPU with accelerate, so that export_hf_checkpoint streams."""
-    # accelerate is optional: imported here, so that only the offload tests, which skip without
-    # it, need it.
-    from accelerate import cpu_offload
-
-    for module in modules:
-        cpu_offload(module, execution_device="cpu")
-
-
 def _with_conv() -> nn.Module:
     """A tiny Llama with a convolution, a module type that no export handler matches."""
     model = get_tiny_llama()
@@ -381,13 +373,8 @@ def test_a_weight_with_a_format_needs_a_handler_from_outside_modelopt(
         export_hf_checkpoint(model, export_dir=tmp_path)
 
 
-@pytest.mark.parametrize("offloaded", [False, True])
-def test_the_export_refuses_before_it_packs_anything(toy_backend, offloaded, tmp_path):
+def test_the_export_refuses_before_it_packs_anything(toy_backend, tmp_path):
     model = _quantize(_with_conv())
-    if offloaded:
-        pytest.importorskip("accelerate")
-        # The streaming export, which packs without _export_transformers_checkpoint.
-        _offload(model.model.layers[1])
     packed = _register_toy_packer(
         QUANTIZATION_W4A16_NVFP4,
         NVFP4_BLOCK_SIZE,
@@ -396,39 +383,71 @@ def test_the_export_refuses_before_it_packs_anything(toy_backend, offloaded, tmp
 
     with pytest.raises(NotImplementedError, match=r"cannot pack model\.layers\.0\.mlp\.conv"):
         export_hf_checkpoint(model, export_dir=tmp_path)
-    # Not even the linears before it, so that every rank of a sharded export refuses alike.
+    # Not even the linears before it.
     assert not packed
 
 
-def test_a_module_whose_weights_take_different_formats_is_refused(toy_backend):
-    def toy_cfg(kind: str) -> dict:
-        return {**TOY_CFG, "backend_extra_args": {"format": kind}}
-
-    model = _quantize(
-        _gpt_oss(),
-        "*experts.gate_up_proj_weight_quantizer",
-        extra_cfg=(
-            {"quantizer_name": "*experts.down_proj_weight_quantizer", "cfg": toy_cfg("int8")},
-        ),
-        cfg=toy_cfg("nvfp4"),
-    )
-    int8 = ExportFormat(quantization_format=QUANTIZATION_INT8_WO)
-    ExportFormatRegistry.register(
-        BACKEND,
-        lambda quantizer: (
-            NVFP4_FORMAT if quantizer.backend_extra_args["format"] == "nvfp4" else int8
-        ),
-    )
-    experts = model.model.layers[0].mlp.experts
+@pytest.mark.parametrize(
+    "layout", ["two_formats", "built_in_sibling", "disabled_sibling", "first_expert_disabled"]
+)
+def test_a_module_whose_weights_do_not_all_take_one_format_is_refused(toy_backend, layout):
+    if layout == "first_expert_disabled":
+        # Fused experts, whose config entry is read from the first expert.
+        model = _quantize(get_tiny_mixtral(), "*experts*weight_quantizer*")
+        experts = model.model.layers[0].mlp.experts
+        experts.gate_up_proj_weight_quantizers[0].disable()
+        _register_format(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+    else:
+        # GPT-OSS experts, whose two weights share one config entry: gate_up_proj takes NVFP4, and
+        # down_proj another format, a built-in one, or none.
+        down_proj_cfg = {
+            "two_formats": {**TOY_CFG, "backend_extra_args": {"format": "int8"}},
+            "built_in_sibling": FP8_CFG,
+        }.get(layout)
+        model = _quantize(
+            _gpt_oss(),
+            "*experts.gate_up_proj_weight_quantizer",
+            extra_cfg=(
+                ({"quantizer_name": "*experts.down_proj_weight_quantizer", "cfg": down_proj_cfg},)
+                if down_proj_cfg
+                else ()
+            ),
+            cfg={**TOY_CFG, "backend_extra_args": {"format": "nvfp4"}},
+        )
+        experts = model.model.layers[0].mlp.experts
+        int8 = ExportFormat(quantization_format=QUANTIZATION_INT8_WO)
+        ExportFormatRegistry.register(
+            BACKEND,
+            lambda quantizer: (
+                NVFP4_FORMAT if quantizer.backend_extra_args["format"] == "nvfp4" else int8
+            ),
+        )
     ExportModuleRegistry.register(predicate=lambda module: module is experts, prepend=True)(
         lambda name, module, ctx: None
     )
 
-    with pytest.raises(NotImplementedError, match="take different formats of ExportFormatRegistry"):
+    with (
+        ExportFormatRegistry.use_formats(),
+        pytest.raises(NotImplementedError, match="must be enabled with one format"),
+    ):
         _export_transformers_checkpoint(model)
 
 
-def test_only_the_hf_exports_use_the_formats(toy_backend):
+def test_a_sharded_model_with_a_format_is_refused(toy_backend, monkeypatch):
+    model = _quantize(get_tiny_llama())
+    packed = _register_toy_packer(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
+    # As for an FSDP2-sharded model, without launching one.
+    monkeypatch.setattr(unified_export_hf, "is_fsdp2_model", lambda model: True)
+
+    with (
+        ExportFormatRegistry.use_formats(),
+        pytest.raises(NotImplementedError, match="model that is not sharded"),
+    ):
+        _export_transformers_checkpoint(model)
+    assert not packed
+
+
+def test_the_in_memory_export_uses_the_formats_while_it_runs(toy_backend, tmp_path):
     model = _quantize(get_tiny_llama())
     quantizer = model.model.layers[0].mlp.down_proj.weight_quantizer
     ExportFormatRegistry.register(BACKEND, NVFP4_FORMAT)
@@ -441,7 +460,7 @@ def test_only_the_hf_exports_use_the_formats(toy_backend):
 
     assert ExportFormatRegistry.format_of(quantizer) is None
     with pytest.raises(RuntimeError, match="stop the export"):
-        _export_transformers_checkpoint(model)
+        export_hf_checkpoint(model, export_dir=tmp_path)
     # The export uses it; then it is out of use again.
     assert seen == [NVFP4_FORMAT]
     assert ExportFormatRegistry.format_of(quantizer) is None
@@ -527,8 +546,24 @@ def _megatron_packing(model: nn.Module, tmp_path) -> None:
     )
 
 
-# Exporters that do not use the formats.
+def _offloaded_export(model: nn.Module, export_dir) -> None:
+    """export_hf_checkpoint of a model with an offloaded layer, which streams the export."""
+    # accelerate is optional: imported here, so that only this case, which skips without it,
+    # needs it.
+    pytest.importorskip("accelerate")
+    from accelerate import cpu_offload
+
+    cpu_offload(model.model.layers[0], execution_device="cpu")
+    export_hf_checkpoint(model, export_dir=export_dir)
+
+
+# Exports that do not use the formats.
 OTHER_EXPORTERS = {
+    "offloaded_export_hf_checkpoint": _offloaded_export,
+    # As the speculative-decoding draft exports call it.
+    "_export_transformers_checkpoint": lambda model, export_dir: _export_transformers_checkpoint(
+        model
+    ),
     "export_hf_vllm_fq_checkpoint": lambda model, export_dir: export_hf_vllm_fq_checkpoint(
         model, export_dir=export_dir, inplace_mem_efficient=True
     ),
@@ -553,49 +588,6 @@ def test_the_other_exporters_ignore_the_formats(toy_backend, exporter, tmp_path)
         NotImplementedError, match=rf"num_bits: {BACKEND}\. ExportFormatRegistry has a format"
     ):
         OTHER_EXPORTERS[exporter](model, tmp_path)
-
-
-def _load_shards(export_dir) -> dict[str, torch.Tensor]:
-    return {k: v for f in export_dir.glob("*.safetensors") for k, v in load_file(f).items()}
-
-
-@pytest.mark.parametrize("offload_lm_head", [True, False])
-def test_offloaded_export_packs_each_module_with_a_format_once(
-    toy_backend, offload_lm_head, tmp_path
-):
-    pytest.importorskip("accelerate")
-    lm_head_cfg = {"quantizer_name": "*lm_head*weight_quantizer", "cfg": TOY_CFG}
-    model = _quantize(get_tiny_llama(), extra_cfg=(lm_head_cfg,))
-    packed = _register_toy_packer(QUANTIZATION_W4A16_NVFP4, NVFP4_BLOCK_SIZE)
-    # A resident lm_head, which no offload window reaches, is packed too.
-    _offload(model.model.layers[0], *([model.lm_head] if offload_lm_head else []))
-    export_hf_checkpoint(model, export_dir=tmp_path)
-
-    state_dict = _load_shards(tmp_path)
-    # A handler called twice for a module would leave tensors other than the exported ones here.
-    assert sorted(packed) == sorted([*MLP_LINEARS, "lm_head"])
-    for name, tensors in packed.items():
-        for key, tensor in tensors.items():
-            exported = state_dict[f"{name}.{key}"]
-            assert exported.dtype == tensor.dtype and torch.equal(exported.float(), tensor.float())
-
-
-@pytest.mark.parametrize("tied", [False, True])
-def test_offloaded_export_of_a_resident_lm_head(tied, tmp_path):
-    pytest.importorskip("accelerate")
-    model = get_tiny_llama(tie_word_embeddings=tied)
-    model = _quantize(model, "*lm_head*weight_quantizer", cfg=FP8_CFG, algorithm="max")
-    _offload(model.model.layers[0])
-    export_hf_checkpoint(model, export_dir=tmp_path)
-
-    state_dict = _load_shards(tmp_path)
-    if tied:
-        # Its weight is the embedding's, which is written unquantized, so it has no scales either.
-        assert not [key for key in state_dict if key.startswith("lm_head.")]
-        assert state_dict["model.embed_tokens.weight"].dtype == torch.bfloat16
-    else:
-        assert state_dict["lm_head.weight"].dtype == torch.float8_e4m3fn
-        assert "lm_head.weight_scale" in state_dict
 
 
 def test_a_backend_without_a_format_is_unsupported(toy_backend, tmp_path):

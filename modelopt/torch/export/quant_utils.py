@@ -623,9 +623,9 @@ def _get_quantization_from_quantizers(
         and getattr(weight_quantizer, "backend", None) in ExportFormatRegistry
     ):
         message += (
-            ". ExportFormatRegistry has a format for its backend, but only export_hf_checkpoint "
-            "and _export_transformers_checkpoint use it; the other exporters, the layerwise "
-            "export included, do not."
+            ". ExportFormatRegistry has a format for its backend, but only the exports inside "
+            "ExportFormatRegistry.use_formats() use it: export_hf_checkpoint of a model held in "
+            "memory by one process, and examples/llm_qat/export.py."
         )
     raise NotImplementedError(message)
 
